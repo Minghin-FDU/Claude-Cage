@@ -48,14 +48,19 @@ export const defaultAppearance = {
   reducedMotion: "system",
   syncGuestTheme: true,
   blurStatusNetwork: false,
+  shortcutScreenshot: false,
 };
 export function normalizeAppearance(value = {}) {
   value = value && typeof value === "object" ? value : {};
+  const shortcutScreenshot = value.shortcutScreenshot === true;
   return {
     ...defaultAppearance,
     ...value,
     syncGuestTheme: value.syncGuestTheme !== false,
-    blurStatusNetwork: value.blurStatusNetwork === true,
+    shortcutScreenshot,
+    // Shortcut screenshots keep the status bar exit IP and location blurred;
+    // Appearance.normalize in internal/workbench/appearance.go applies the same rule.
+    blurStatusNetwork: shortcutScreenshot || value.blurStatusNetwork === true,
     customThemes: Array.isArray(value.customThemes) ? value.customThemes : [],
     lightTheme: {
       ...defaultAppearance.lightTheme,

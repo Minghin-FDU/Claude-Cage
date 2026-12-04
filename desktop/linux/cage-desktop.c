@@ -1080,6 +1080,22 @@ static gboolean start_smoke(gpointer data) {
     g_free(body); g_free(phase); g_free(marker);
     return G_SOURCE_REMOVE;
 }
+/* The workbench's privacy screenshot: the visible page goes to the host clipboard
+   as an image. The owner-change handler bumps clipboard_revision. */
+static void screenshot_captured(GObject *source, GAsyncResult *result, gpointer data) {
+    PendingReply *pending = data;
+    cairo_surface_t *surface = webkit_web_view_get_snapshot_finish(WEBKIT_WEB_VIEW(source), result, NULL);
+    int width = surface ? cairo_image_surface_get_width(surface) : 0;
+    int height = surface ? cairo_image_surface_get_height(surface) : 0;
+    GdkPixbuf *image = width > 0 && height > 0 ? gdk_pixbuf_get_from_surface(surface, 0, 0, width, height) : NULL;
+    if (image) {
+        gtk_clipboard_set_image(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD), image);
+        reply_json(pending->reply, pending->context, "true");
+        g_object_unref(image);
+    } else reply_error(pending->reply, "未能复制截图到剪贴板，请重试");
+    if (surface) cairo_surface_destroy(surface);
+    pending_free(pending);
+}
 static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *value, WebKitScriptMessageReply *reply, gpointer data) {
     (void)manager; (void)data;
     char *json = jsc_value_to_json(value, 0);
@@ -1308,6 +1324,9 @@ static gboolean bridge_received(WebKitUserContentManager *manager, JSCValue *val
         gtk_clipboard_set_text(clipboard, text, -1);
         gtk_clipboard_store(clipboard);
         reply_json(reply, context, "true");
+    } else if (!strcmp(name, "captureScreenshot")) {
+        webkit_web_view_get_snapshot(app.web, WEBKIT_SNAPSHOT_REGION_VISIBLE, WEBKIT_SNAPSHOT_OPTIONS_NONE, NULL,
+            screenshot_captured, pending_reply(reply, context));
     } else if (!strcmp(name, "appearance")) {
         const char *mode = text_member(request, "mode");
         const char *background = text_member(request, "background");

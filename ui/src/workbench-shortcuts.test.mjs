@@ -75,3 +75,34 @@ test("non-Latin shortcuts preserve terminal ownership and respect the active lay
   assert.equal(resolveWorkbenchShortcut(ctrl("Dead", {code:"KeyT"}), {isMac:false}), null);
   assert.equal(resolveWorkbenchShortcut(ctrl("е", {code:"KeyT", isComposing:true}), {isMac:false}), null);
 });
+
+test("capture screenshot uses Ctrl+Shift+S on Windows/Linux and Cmd+Shift+S on macOS only when enabled", () => {
+  const on = { screenshotShortcut: true };
+  const capture = { type: "capture-screenshot" };
+  assert.deepEqual(resolveWorkbenchShortcut(ctrl("S", { shiftKey: true }), { ...on, isMac: false }), capture);
+  assert.deepEqual(resolveWorkbenchShortcut(cmd("s", { shiftKey: true }), { ...on, isMac: true }), capture);
+  assert.deepEqual(resolveWorkbenchShortcut(ctrl("Ы", { code: "KeyS", shiftKey: true }), { ...on, isMac: false }), capture);
+  assert.equal(resolveWorkbenchShortcut(ctrl("S", { shiftKey: true }), { isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(cmd("s", { shiftKey: true }), { isMac: true }), null);
+  assert.equal(resolveWorkbenchShortcut(ctrl("s"), { ...on, isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(ctrl("S", { shiftKey: true }), { ...on, isMac: true }), null);
+  assert.equal(resolveWorkbenchShortcut(cmd("s", { shiftKey: true }), { ...on, isMac: false }), null);
+  assert.equal(resolveWorkbenchShortcut(ctrl("S", { shiftKey: true, altKey: true }), { ...on, isMac: false }), null);
+});
+
+test("capture screenshot works from terminals and modals but leaves desktop panes, dialogs and text editing alone", () => {
+  const capture = { type: "capture-screenshot" };
+  const press = ctrl("S", { shiftKey: true });
+  const on = { isMac: false, screenshotShortcut: true, hasCurrentTab: true, switchTabCount: 3 };
+  assert.deepEqual(resolveWorkbenchShortcut(press, { ...on, inTerminal: true }), capture);
+  assert.deepEqual(resolveWorkbenchShortcut(press, { ...on, hasModal: true }), capture);
+  assert.equal(resolveWorkbenchShortcut(ctrl("s"), { ...on, inTerminal: true }), null);
+  for (const context of [
+    { inDesktopPane: true }, { inDesktopPane: true, hasModal: true }, { inEnvironmentDialog: true },
+    { inBrowserDialog: true }, { hasDialog: true },
+    { hasProjectDialog: true, hasModal: true }, { hasRename: true, hasModal: true },
+  ]) {
+    assert.equal(resolveWorkbenchShortcut(press, { ...on, ...context }), null, JSON.stringify(context));
+  }
+  assert.equal(resolveWorkbenchShortcut(cmd("s", { shiftKey: true }), { isMac: true, screenshotShortcut: true, inDesktopPane: true }), null);
+});

@@ -311,6 +311,19 @@ test("blurStatusNetwork defaults to off, only explicit true enables it, and stay
   assert.equal("blurStatusNetwork" in doc, false);
 });
 
+test("shortcutScreenshot defaults to off, keeps blurStatusNetwork on while enabled, and stays out of theme documents", () => {
+  assert.equal(defaultAppearance.shortcutScreenshot, false);
+  assert.equal(normalizeAppearance({}).shortcutScreenshot, false);
+  assert.equal(normalizeAppearance({ shortcutScreenshot: "true" }).shortcutScreenshot, false);
+  const enabled = normalizeAppearance({ shortcutScreenshot: true, blurStatusNetwork: false });
+  assert.equal(enabled.shortcutScreenshot, true);
+  assert.equal(enabled.blurStatusNetwork, true);
+  // Turning the shortcut off keeps whatever blur state is current.
+  assert.equal(normalizeAppearance({ ...enabled, shortcutScreenshot: false }).blurStatusNetwork, true);
+  assert.equal(normalizeAppearance({ shortcutScreenshot: false, blurStatusNetwork: false }).blurStatusNetwork, false);
+  assert.equal("shortcutScreenshot" in themeDocument("Theme Export", { ...defaultAppearance, shortcutScreenshot: true }), false);
+});
+
 test("status bar exit IP and location blur only when enabled and reveal on hover or keyboard focus", () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), "utf8");
   assert.match(read("./appearance.jsx"), /root\.dataset\.blurStatusNetwork = String\(appearance\.blurStatusNetwork\)/);

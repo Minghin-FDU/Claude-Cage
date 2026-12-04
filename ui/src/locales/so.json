@@ -3711,5 +3711,10 @@
   "设备已改名": "Magaca qalabka waa la beddelay",
   "这台设备在 Tailscale 中的名称已从 {0} 改为 {1}。如果你在 Tailscale 管理后台手动改过名称，以管理后台为准。": "Magaca qalabkan ee Tailscale waxaa laga beddelay {0} loona beddelay {1}. Haddii aad gacanta kaga beddeshay xaruunta maamulka Tailscale, magaca halkaas ku yaalla ayaa shaqaynaya.",
   "新名称": "magac cusub",
-  "知道了": "Waan fahmay"
+  "知道了": "Waan fahmay",
+  "快捷键截图": "Sawir shaashadeed oo fure gaaban ah",
+  "在 Cage 桌面应用中按 {0}，将当前工作台画面复制到剪贴板；截图时状态栏中的 IP 与位置保持模糊。": "Gudaha abka desktop-ka Cage, riix {0} si aad muuqaalka hadda ee goobta shaqada ugu koobiyeyso sabuuradda (clipboard); sawirka dhexdiisa, IP-ga iyo goobta baarka xaaladda waxay ahaanayaan kuwo aan caddayn.",
+  "已开启快捷键截图，为防泄露强制保持模糊。": "Sawir shaashadeedka fure gaaban waa shidan yahay, sidaa darteed ka dhigista aan caddayn way sii shidnaanaysaa si looga hortago xog baxsasho.",
+  "已复制脱敏截图到剪贴板": "Sawir shaashadeed oo xogta xasaasiga ah la qariyay ayaa lagu koobiyeeyay sabuuradda (clipboard)",
+  "未能复制截图到剪贴板，请重试": "Lama koobiyeyn karin sawir shaashadeedka sabuuradda (clipboard), fadlan isku day mar kale"
 }

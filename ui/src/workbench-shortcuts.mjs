@@ -19,6 +19,7 @@ export function resolveWorkbenchShortcut(
     hasCurrentTab = false,
     desktopOpen = false,
     switchTabCount = 0,
+    screenshotShortcut = false,
   } = {},
 ) {
   if (inEnvironmentDialog || !primaryModifier(event, !isMac)) return null;
@@ -37,6 +38,11 @@ export function resolveWorkbenchShortcut(
 
   if (key === "," && !event.shiftKey && !hasProjectDialog && !hasRename) {
     return { type: "open-settings" };
+  }
+  // Privacy screenshots work over terminals, pages and settings. Remote desktop
+  // panes keep the chord for guest apps (Save As), as do in-place edits.
+  if (screenshotShortcut && key === "s" && event.shiftKey && !inDesktopPane && !hasProjectDialog && !hasRename) {
+    return { type: "capture-screenshot" };
   }
   if (hasModal) {
     return key === "w" && !event.shiftKey ? { type: "close-modal" } : null;

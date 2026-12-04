@@ -390,6 +390,7 @@ export const backendMessageKeys = [
   "请重新检测；仍失败时导出诊断包。",
   "连接恢复后会自动重试，也可手动重新检测。",
   // Common workbench HTTP & native errors
+  "未能复制截图到剪贴板，请重试",
   "本地账户尚未初始化",
   "请先解锁 Cage",
   "请先启动 Cage 环境",

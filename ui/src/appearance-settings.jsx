@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import { api, native, nativeAvailable } from "./api";
 import { useAppearance } from "./appearance";
-import { isLinux, isMac, isWindows } from "./platform.mjs";
+import { isLinux, isMac, isWindows, shortcut } from "./platform.mjs";
 import {
   colorGroups,
   colorTokens,
@@ -673,6 +673,7 @@ export function AppearanceSettings() {
           customThemes: previous.customThemes,
           syncGuestTheme: previous.syncGuestTheme,
           blurStatusNetwork: previous.blurStatusNetwork,
+          shortcutScreenshot: previous.shortcutScreenshot,
         }))
       )
         setSynced(true);
@@ -827,7 +828,9 @@ export function AppearanceSettings() {
           )}
           <SettingRow
             label={tr("模糊状态栏中的 IP 与位置")}
-            description={tr("截图或共享屏幕时模糊底部状态栏中的出口 IP 和位置，鼠标悬停或键盘聚焦时显示。")}
+            description={appearance.shortcutScreenshot
+              ? tr("已开启快捷键截图，为防泄露强制保持模糊。")
+              : tr("截图或共享屏幕时模糊底部状态栏中的出口 IP 和位置，鼠标悬停或键盘聚焦时显示。")}
           >
             <label className="appearance-switch">
               <input
@@ -835,7 +838,22 @@ export function AppearanceSettings() {
                 role="switch"
                 aria-label={tr("模糊状态栏中的 IP 与位置")}
                 checked={appearance.blurStatusNetwork}
+                disabled={appearance.shortcutScreenshot}
                 onChange={(e) => patch({ blurStatusNetwork: e.target.checked })}
+              />
+            </label>
+          </SettingRow>
+          <SettingRow
+            label={tr("快捷键截图")}
+            description={tr("在 Cage 桌面应用中按 {0}，将当前工作台画面复制到剪贴板；截图时状态栏中的 IP 与位置保持模糊。", shortcut("⌘⇧S"))}
+          >
+            <label className="appearance-switch">
+              <input
+                type="checkbox"
+                role="switch"
+                aria-label={tr("快捷键截图")}
+                checked={appearance.shortcutScreenshot}
+                onChange={(e) => patch({ shortcutScreenshot: e.target.checked })}
               />
             </label>
           </SettingRow>

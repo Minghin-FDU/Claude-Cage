@@ -35,7 +35,8 @@ import { usePasswordVault } from "./password-vault";
 import { SettingsPanel } from "./settings";
 import { SetupProgress } from "./setup-progress";
 import { GuestSystemPicker, validGuestChoice } from "./guest-system-picker";
-import { AppearanceProvider } from "./appearance";
+import { AppearanceProvider, useShortcutScreenshot } from "./appearance";
+import { privacyScreenshot } from "./privacy-screenshot.mjs";
 import { EnvironmentShield } from "./environment-shield";
 import { TailscalePanel } from "./tailscale";
 import { HostPluginsPanel, pluginPages, pluginPageTitle, useHostPlugins } from "./host-plugins";
@@ -108,9 +109,12 @@ function readStoredProjectAppearances(key) {
   catch { return {}; }
 }
 
+const takePrivacyScreenshot = privacyScreenshot({ native });
+
 function App() {
   const tr = useTranslation();
   const { account } = useAccount();
+  const screenshotShortcut = useShortcutScreenshot();
   const [, refreshClientPreferences] = useState(0);
   useEffect(() => {
     const refresh = () => refreshClientPreferences((value) => value + 1);
@@ -1546,6 +1550,7 @@ function App() {
         hasCurrentTab: Boolean(current),
         desktopOpen,
         switchTabCount: switchTabs.length,
+        screenshotShortcut: screenshotShortcut && nativeAvailable(),
       });
       if (!intent) return;
       if (intent.type === "close-modal") {
@@ -1564,6 +1569,15 @@ function App() {
         event.preventDefault();
         event.stopImmediatePropagation();
         openSettings();
+        return;
+      }
+      if (intent.type === "capture-screenshot") {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        void takePrivacyScreenshot().then(
+          (copied) => { if (copied) notify(tr("已复制脱敏截图到剪贴板")); },
+          (error) => notify(error.message, "error"),
+        );
         return;
       }
       if (intent.type === "show-favorites") {
@@ -1750,6 +1764,7 @@ function App() {
     desktopOpen,
     viewingAccountDesktop,
     terminalChoice,
+    screenshotShortcut,
   ]);
   const project = tr(projectName(contentWorkspace, groups, tr("新项目")));
   const tabLayoutKey = status?.environment_identity_directory || status?.environment_directory || status?.workspace;

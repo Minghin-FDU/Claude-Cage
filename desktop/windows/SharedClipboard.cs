@@ -31,6 +31,16 @@ internal static class SharedClipboard
     internal static void WithRetry(Action operation) =>
         WithRetry(() => { operation(); return true; });
 
+    // Publish both DIB/Bitmap and PNG stream so transparency survives in modern Windows apps.
+    internal static void WriteImage(byte[] png, Image image)
+    {
+        using var pngCopy = new MemoryStream(png, writable: false);
+        var data = new DataObject();
+        data.SetImage(image);
+        data.SetData("PNG", false, pngCopy);
+        WithRetry(() => Clipboard.SetDataObject(data, copy: true));
+    }
+
     internal static byte[]? ReadPngBytes()
     {
         return WithRetry(() =>
@@ -302,15 +312,7 @@ internal static class SharedClipboard
                     catch { /* Fall through to write if existing image cannot be inspected. */ }
                 }
                 lastImageDigest = digest;
-                if (!sameOnClipboard)
-                {
-                    // Publish both DIB/Bitmap and PNG stream so transparency survives in modern Windows apps.
-                    using var pngCopy = new MemoryStream(bytes, writable: false);
-                    var data = new DataObject();
-                    data.SetImage(image);
-                    data.SetData("PNG", false, pngCopy);
-                    WithRetry(() => Clipboard.SetDataObject(data, copy: true));
-                }
+                if (!sameOnClipboard) WriteImage(bytes, image);
             }
             else if (request.TryGetProperty("text", out var text))
             {

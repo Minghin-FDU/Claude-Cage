@@ -220,3 +220,62 @@ func TestAppearanceBlurStatusNetworkPersistsAndDefaultsOff(t *testing.T) {
 		t.Fatalf("blurStatusNetwork did not persist: %s", w.Body.String())
 	}
 }
+
+func TestAppearanceShortcutScreenshotKeepsStatusNetworkBlurred(t *testing.T) {
+	s := &Server{profile: t.TempDir()}
+	if defaultAppearance().ShortcutScreenshot {
+		t.Fatal("shortcut screenshots must default to off")
+	}
+	post := func(a Appearance) Appearance {
+		t.Helper()
+		b, _ := json.Marshal(a)
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest("POST", "/api/appearance", bytes.NewReader(b))
+		req.Header.Set("Content-Type", "application/json")
+		s.saveAppearance(w, req)
+		var saved Appearance
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &saved) != nil {
+			t.Fatalf("save failed: %d %s", w.Code, w.Body.String())
+		}
+		return saved
+	}
+	get := func(server *Server) Appearance {
+		t.Helper()
+		w := httptest.NewRecorder()
+		server.getAppearance(w, httptest.NewRequest("GET", "/api/appearance", nil))
+		var loaded Appearance
+		if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &loaded) != nil {
+			t.Fatalf("load failed: %d %s", w.Code, w.Body.String())
+		}
+		return loaded
+	}
+	enabled := defaultAppearance()
+	enabled.ShortcutScreenshot = true
+	saved := post(enabled)
+	if !saved.ShortcutScreenshot || !saved.BlurStatusNetwork {
+		t.Fatalf("enabling shortcut screenshots must keep the status bar blurred: %+v", saved)
+	}
+	var stored Appearance
+	if raw, err := os.ReadFile(filepath.Join(s.profile, "appearance.json")); err != nil || json.Unmarshal(raw, &stored) != nil || !stored.BlurStatusNetwork {
+		t.Fatalf("stored appearance must keep the blur: %s", raw)
+	}
+	if loaded := get(&Server{profile: s.profile}); !reflect.DeepEqual(loaded, saved) {
+		t.Fatalf("reload changed the appearance: %+v", loaded)
+	}
+	// A hand-edited file cannot turn the blur off while the shortcut is on.
+	edited := saved
+	edited.BlurStatusNetwork = false
+	b, _ := json.Marshal(edited)
+	if err := os.WriteFile(filepath.Join(s.profile, "appearance.json"), b, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if loaded := get(s); !loaded.ShortcutScreenshot || !loaded.BlurStatusNetwork {
+		t.Fatalf("hand-edited appearance bypassed the blur: %+v", loaded)
+	}
+	// Turning the shortcut off keeps the blur the user last saw.
+	disabled := saved
+	disabled.ShortcutScreenshot = false
+	if off := post(disabled); off.ShortcutScreenshot || !off.BlurStatusNetwork {
+		t.Fatalf("turning shortcut screenshots off must leave the blur on: %+v", off)
+	}
+}

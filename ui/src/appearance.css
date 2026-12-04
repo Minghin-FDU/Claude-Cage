@@ -636,6 +636,14 @@ button.primary:hover:not(:disabled) {
 :root[data-blur-status-network="true"] .status-bar button:focus-visible .status-network-value {
   filter: none;
 }
+/* While the desktop shell captures a privacy screenshot, hover and keyboard focus
+   do not reveal the values, and the blur applies at once instead of fading in. */
+:root[data-capturing-screenshot="true"] .status-network-value,
+:root[data-capturing-screenshot="true"] .status-bar button:hover .status-network-value,
+:root[data-capturing-screenshot="true"] .status-bar button:focus-visible .status-network-value {
+  filter: blur(5px);
+  transition: none;
+}
 .appearance-switch input:checked:after {
   background: var(--accent-ink);
 }

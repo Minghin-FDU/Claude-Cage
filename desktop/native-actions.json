@@ -6,6 +6,7 @@
     "appUpdate",
     "appearance",
     "browserDownloadAction",
+    "captureScreenshot",
     "chooseFolder",
     "chooseUploadFiles",
     "clipboardRead",

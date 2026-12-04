@@ -15,7 +15,11 @@ import {
 } from "./appearance-state.mjs";
 
 const AppearanceContext = createContext(null);
+// Only the shortcut flag, so the workbench keydown handler can read it without
+// re-rendering on every appearance edit (the full context value changes each time).
+const ShortcutScreenshotContext = createContext(false);
 export const useAppearance = () => useContext(AppearanceContext);
+export const useShortcutScreenshot = () => useContext(ShortcutScreenshotContext);
 export function AppearanceProvider({ children }) {
   const [appearance, setAppearance] = useState(() => {
     try {
@@ -175,7 +179,9 @@ export function AppearanceProvider({ children }) {
         retry: () => update(current.current),
       }}
     >
-      {children}
+      <ShortcutScreenshotContext.Provider value={appearance.shortcutScreenshot}>
+        {children}
+      </ShortcutScreenshotContext.Provider>
     </AppearanceContext.Provider>
   );
 }

@@ -3711,5 +3711,10 @@
   "设备已改名": "Dispositivo renombrado",
   "这台设备在 Tailscale 中的名称已从 {0} 改为 {1}。如果你在 Tailscale 管理后台手动改过名称，以管理后台为准。": "El nombre de este dispositivo en Tailscale cambió de {0} a {1}. Si lo cambiaste manualmente en la consola de administración de Tailscale, prevalece el nombre de la consola.",
   "新名称": "nuevo nombre",
-  "知道了": "Entendido"
+  "知道了": "Entendido",
+  "快捷键截图": "Captura con atajo de teclado",
+  "在 Cage 桌面应用中按 {0}，将当前工作台画面复制到剪贴板；截图时状态栏中的 IP 与位置保持模糊。": "En la aplicación de escritorio de Cage, pulsa {0} para copiar la vista actual del área de trabajo al portapapeles; la IP y la ubicación de la barra de estado se mantienen difuminadas en la captura.",
+  "已开启快捷键截图，为防泄露强制保持模糊。": "La captura con atajo de teclado está activada, por lo que el difuminado se mantiene para evitar filtraciones.",
+  "已复制脱敏截图到剪贴板": "Captura con datos ocultos copiada al portapapeles",
+  "未能复制截图到剪贴板，请重试": "No se pudo copiar la captura al portapapeles; vuelva a intentarlo"
 }

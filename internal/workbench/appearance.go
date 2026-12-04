@@ -35,21 +35,31 @@ type SavedAppearanceTheme struct {
 	Dark  AppearanceTheme `json:"darkTheme"`
 }
 type Appearance struct {
-	CustomThemes      []SavedAppearanceTheme `json:"customThemes,omitempty"`
-	Mode              string                 `json:"mode"`
-	Light             AppearanceTheme        `json:"lightTheme"`
-	Dark              AppearanceTheme        `json:"darkTheme"`
-	UIFontSize        int                    `json:"uiFontSize"`
-	CodeFontSize      int                    `json:"codeFontSize"`
-	PointerCursors    bool                   `json:"pointerCursors"`
-	FontSmoothing     bool                   `json:"fontSmoothing"`
-	ReducedMotion     string                 `json:"reducedMotion"`
-	SyncGuestTheme    bool                   `json:"syncGuestTheme"`
-	BlurStatusNetwork bool                   `json:"blurStatusNetwork"`
+	CustomThemes       []SavedAppearanceTheme `json:"customThemes,omitempty"`
+	Mode               string                 `json:"mode"`
+	Light              AppearanceTheme        `json:"lightTheme"`
+	Dark               AppearanceTheme        `json:"darkTheme"`
+	UIFontSize         int                    `json:"uiFontSize"`
+	CodeFontSize       int                    `json:"codeFontSize"`
+	PointerCursors     bool                   `json:"pointerCursors"`
+	FontSmoothing      bool                   `json:"fontSmoothing"`
+	ReducedMotion      string                 `json:"reducedMotion"`
+	SyncGuestTheme     bool                   `json:"syncGuestTheme"`
+	BlurStatusNetwork  bool                   `json:"blurStatusNetwork"`
+	ShortcutScreenshot bool                   `json:"shortcutScreenshot"`
 }
 
 func defaultAppearance() Appearance {
 	return Appearance{Mode: "system", Light: AppearanceTheme{Preset: "codex", Accent: "#339cff", Surface: "#ffffff", Ink: "#1a1c1f", Contrast: 45}, Dark: AppearanceTheme{Preset: "codex", Accent: "#339cff", Surface: "#181818", Ink: "#ffffff", Contrast: 60}, UIFontSize: 14, CodeFontSize: 13, FontSmoothing: true, ReducedMotion: "system", SyncGuestTheme: true}
+}
+
+// normalize applies rules that tie fields together. Shortcut screenshots keep
+// the status bar network values blurred however the settings were written;
+// normalizeAppearance in ui/src/appearance-state.mjs applies the same rule.
+func (a *Appearance) normalize() {
+	if a.ShortcutScreenshot {
+		a.BlurStatusNetwork = true
+	}
 }
 
 func (a Appearance) validate() error {
@@ -144,6 +154,7 @@ func (s *Server) saveAppearance(w http.ResponseWriter, r *http.Request) {
 	if !readJSON(w, r, &a, 512<<10) {
 		return
 	}
+	a.normalize()
 	if err := a.validate(); err != nil {
 		requestError(w, err)
 		return

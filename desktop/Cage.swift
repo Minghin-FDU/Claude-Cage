@@ -740,6 +740,13 @@ final class CageApp: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNaviga
         case "clipboardWrite":
             guard let text = body["text"] as? String else { replyHandler(nil,"缺少文本"); return }
             NSPasteboard.general.clearContents(); NSPasteboard.general.setString(text, forType:.string); replyHandler(true,nil)
+        case "captureScreenshot":
+            webView.takeSnapshot(with: nil) { image, _ in
+                var written = false
+                if let image { NSPasteboard.general.clearContents(); written = NSPasteboard.general.writeObjects([image]) }
+                guard written else { replyHandler(nil,"未能复制截图到剪贴板，请重试"); return }
+                replyHandler(true,nil)
+            }
         case "saveBrowserDownload":
             guard !nativeFilePanelOpen, let id = body["id"] as? String, UUID(uuidString:id) != nil else { replyHandler(nil,"请先完成当前文件窗口"); return }
             let panel = NSSavePanel(); panel.canCreateDirectories = true

@@ -757,6 +757,19 @@ internal sealed class MainWindow : Form
                 case "clipboardWrite":
                     SharedClipboard.WithRetry(() => { if (request.Text("text") is { Length: > 0 } text) Clipboard.SetText(text); else Clipboard.Clear(); });
                     result = true; break;
+                case "captureScreenshot":
+                {
+                    try
+                    {
+                        using var png = new MemoryStream();
+                        await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, png);
+                        png.Position = 0;
+                        using var image = Image.FromStream(png);
+                        SharedClipboard.WriteImage(png.ToArray(), image);
+                    }
+                    catch (Exception error) { throw new IOException("未能复制截图到剪贴板，请重试", error); }
+                    result = true; break;
+                }
                 case "refreshLanguage":
                     await InterfaceLanguage.Refresh();
                     retry.Text = InterfaceLanguage.Text("重试连接");
