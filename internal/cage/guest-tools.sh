@@ -7,6 +7,21 @@ cage_tool_version() {
   awk '$1 ~ /^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$/ && !found { print $1; found=1 }'
 }
 
+# Base and desktop-service packages. On a first boot cloud-init or
+# unattended-upgrades can still hold dpkg's frontend lock; APT waits a bounded
+# time for it to be released. The lock is never removed and the other process
+# is never stopped. A failure leaves the marker the host reads to name it.
+cage_apt_get() {
+  local status
+  if sudo env DEBIAN_FRONTEND=noninteractive APT_CONFIG="${CAGE_APT_CONFIG:-/dev/null}" apt-get -o DPkg::Lock::Timeout=300 "$@" </dev/null; then
+    return 0
+  else
+    status=$?
+  fi
+  printf 'APT_FAILED exit=%s command=apt-get %s\n' "$status" "$*" >&2
+  return "$status"
+}
+
 # Both desktop installers use APT's own partial cache and signature checks.
 # Index refreshes keep the maintenance channel's shorter timeout. Only package
 # transfers need longer to recover from a stalled read.

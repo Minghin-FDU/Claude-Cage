@@ -195,6 +195,114 @@ esac
 		})
 	}
 }
+
+// Issue #1448: the journal replay waits a bounded time for another package
+// manager holding dpkg's lock, never touching the lock, and stops at once on any
+// other dpkg failure. Both failures leave the marker the host classifies.
+func TestAPTBootstrapWaitsBoundedForHeldDpkgLock(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	for _, tc := range []struct {
+		mode  string
+		calls string
+		ok    bool
+	}{
+		{"lock-clears", "configure\nconfigure\n", true},
+		{"lock-persists", "configure\nconfigure\nconfigure\n", false},
+		{"broken", "configure\n", false},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			dir := t.TempDir()
+			os.WriteFile(filepath.Join(dir, "os-release"), []byte("ID=debian\nVERSION_ID=13\n"), 0600)
+			os.MkdirAll(filepath.Join(dir, "updates"), 0700)
+			os.WriteFile(filepath.Join(dir, "updates", "0001"), nil, 0600)
+			os.WriteFile(filepath.Join(dir, "lock-frontend"), []byte("held"), 0600)
+			commands := map[string]string{
+				"sudo":       "#!/bin/sh\nexec \"$@\"\n",
+				"dpkg-query": "#!/bin/sh\necho 3.0.4\n",
+				"sleep":      "#!/bin/sh\nexit 0\n",
+				"dpkg": `#!/bin/sh
+[ "$*" = '--configure -a' ] || exit 0
+printf 'configure\n' >> "$FIXTURE/requests"
+n=$(wc -l < "$FIXTURE/requests")
+case "$MODE" in
+ lock-clears) [ "$n" -ge 2 ] && { rm -f "$FIXTURE"/updates/*; exit 0; };;
+ broken) echo 'dpkg: error processing package openbox (--configure):' >&2; exit 1;;
+esac
+echo 'dpkg: error: dpkg frontend lock was locked by /usr/bin/unattended-upgrade process with pid 812' >&2
+exit 2
+`,
+			}
+			for name, body := range commands {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			script := strings.ReplaceAll(APTBootstrapScript, ". /etc/os-release", ". \"$FIXTURE/os-release\"")
+			script = strings.ReplaceAll(script, "/var/lib/dpkg/updates", "$FIXTURE/updates")
+			script = strings.Replace(script, "lock_wait=300", "lock_wait=10", 1)
+			cmd := exec.Command("sh", "-c", script+"\nprintf continued >> \"$FIXTURE/continued\"\n")
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "MODE="+tc.mode, "TMPDIR="+dir)
+			out, err := cmd.CombinedOutput()
+			requests, _ := os.ReadFile(filepath.Join(dir, "requests"))
+			_, continued := os.Stat(filepath.Join(dir, "continued"))
+			if string(requests) != tc.calls || (err == nil) != tc.ok || (continued == nil) != tc.ok {
+				t.Fatalf("calls %q, err %v: %s", requests, err, out)
+			}
+			if !tc.ok && !strings.Contains(string(out), "APT_FAILED exit=") || !tc.ok && !strings.Contains(string(out), "command=dpkg --configure -a") {
+				t.Fatalf("failed replay did not report its command: %s", out)
+			}
+			if data, _ := os.ReadFile(filepath.Join(dir, "lock-frontend")); string(data) != "held" {
+				t.Fatal("lock file touched")
+			}
+		})
+	}
+}
+
+// The desktop-services installs wait for dpkg's lock with a bound and report
+// a failure with the marker; they never run without a lock timeout.
+func TestDesktopServicesAPTWaitsForLockAndReports(t *testing.T) {
+	skipGuestScriptOnWindows(t)
+	if strings.Contains(guestServices, "apt-get install") {
+		t.Fatal("desktop services call apt-get without the bounded lock wait")
+	}
+	start := strings.Index(guestTools, "cage_apt_get() {")
+	if start < 0 {
+		t.Fatal("cage_apt_get missing")
+	}
+	end := strings.Index(guestTools[start:], "\n}\n")
+	if end < 0 {
+		t.Fatal("cage_apt_get missing")
+	}
+	function := guestTools[start : start+end+3]
+	for _, tc := range []struct {
+		name, want string
+		fail       bool
+	}{
+		{"default", "DPkg::Lock::Timeout=300 install -y xdg-utils", false},
+		{"busy", "DPkg::Lock::Timeout=300 install -y xdg-utils", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			os.WriteFile(filepath.Join(dir, "sudo"), []byte("#!/bin/sh\nexec \"$@\"\n"), 0755)
+			os.WriteFile(filepath.Join(dir, "apt-get"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" > \"$FIXTURE/args\"\n[ \"$FAIL\" != 1 ] || { echo 'E: Could not get lock /var/lib/dpkg/lock-frontend. It is held by process 812 (apt-get)' >&2; exit 100; }\n"), 0755)
+			cmd := exec.Command("bash", "-c", "set -euo pipefail\n"+function+"cage_apt_get install -y xdg-utils\necho continued")
+			fail := "0"
+			if tc.fail {
+				fail = "1"
+			}
+			cmd.Env = append(os.Environ(), "PATH="+dir+":"+os.Getenv("PATH"), "FIXTURE="+dir, "FAIL="+fail)
+			out, err := cmd.CombinedOutput()
+			args, _ := os.ReadFile(filepath.Join(dir, "args"))
+			if !strings.Contains(string(args), tc.want) || (err != nil) != tc.fail || strings.Contains(string(out), "continued") == tc.fail {
+				t.Fatalf("args %q err %v: %s", args, err, out)
+			}
+			if tc.fail && !strings.Contains(string(out), "APT_FAILED exit=100 command=apt-get install -y xdg-utils") {
+				t.Fatalf("missing marker: %s", out)
+			}
+		})
+	}
+}
+
 func TestGuestInstallEntrypointsCheckAPTFirst(t *testing.T) {
 	for name, script := range map[string]string{"lima": DebianPrepareScript, "services": GuestSetup, "start": DefaultConfig().StartScript(), "tools": ToolsUpdateScript()} {
 		gate := strings.Index(script, "CAGE_APT_BOOTSTRAP")

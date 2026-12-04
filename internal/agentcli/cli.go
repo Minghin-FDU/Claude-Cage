@@ -334,7 +334,7 @@ func runAgent(args []string, stdin io.Reader, stdout io.Writer, clientOnly bool)
 			return finish(data, &workbench.AgentError{Code: "job_canceled", Message: message, NextAction: "status"})
 		}
 		if job.Error != "" {
-			return finish(data, &workbench.AgentError{Code: "job_failed", Message: job.Error, NextAction: "doctor"})
+			return finish(data, jobFailure(job))
 		}
 		return finish(data, nil)
 	default:
@@ -377,6 +377,34 @@ func agentWaitTarget(parent context.Context, path string, target workbench.Agent
 	}
 }
 
+// jobFailure maps a finished, failed job. Only a failure the controller
+// recorded as clearing by itself is retryable; everything else, including an
+// interrupted or broken package state and missing permissions, is not.
+func jobFailure(job workbench.Job) *workbench.AgentError {
+	if job.Recovery == workbench.PackageManagerBusyRecovery {
+		return &workbench.AgentError{
+			Code:       "package_manager_busy",
+			Message:    job.Error,
+			NextAction: jobRetryAction(job.Kind),
+			Retryable:  true,
+		}
+	}
+	return &workbench.AgentError{Code: "job_failed", Message: job.Error, NextAction: "doctor"}
+}
+
+// jobRetryAction names the operation that submits the same work again.
+func jobRetryAction(kind string) string {
+	switch kind {
+	case "start", "setup":
+		return "environment.start"
+	case "environment-update":
+		return "environment.update"
+	case "environment-tools":
+		return "environment.tools"
+	}
+	return "status"
+}
+
 // environmentCheck reads status. A ready environment whose gate is closed
 // refuses guest connections, so it is not reported as ready (#761).
 func environmentCheck(state json.RawMessage) (code, status, next string) {
@@ -398,6 +426,8 @@ func environmentCheck(state json.RawMessage) (code, status, next string) {
 	switch {
 	case view.Job.Running:
 		return "job_running", "waiting", "job " + view.Job.ID
+	case view.Job.Error != "" && view.Job.Recovery == workbench.PackageManagerBusyRecovery:
+		return "package_manager_busy", "blocked", jobRetryAction(view.Job.Kind)
 	case view.Job.Error != "":
 		return "job_failed", "blocked", "diagnostics"
 	case view.Update:

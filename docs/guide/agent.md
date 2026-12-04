@@ -235,6 +235,7 @@ cage agent job 012345abcdef --wait 30m
 | `state_conflict`、`service_busy` | 读取当前任务和系统状态；有在途任务时等待原任务完成。 |
 | `unsupported_operation` | 检查当前平台的能力，使用对应版本指南。 |
 | `job_failed` | 保留 `data.error` 与脱敏的任务日志，检查当前配置、来源可用性、空间与主机条件。 |
+| `package_manager_busy` | 客机中另一个 apt/dpkg 进程（如首次开机的自动更新）在限定等待后仍持有 dpkg 锁，作业 `recovery` 为 `package-manager-busy`，`retryable: true`。等待几分钟后执行 `next_action`（通常是 `environment.start`）；不要删除锁文件或结束该进程。中断的安装、依赖损坏和权限错误仍报 `job_failed`，不可重试。 |
 | `outcome_unknown`、`job_not_found` | 读取实际副作用；代理导入、安装和迁移都不能盲目重新提交。 |
 | 外网未放行或检查失败 | 检查所选代理、链路、出口规则、时间和位置；保持失败时关闭外网。用户授权后可切换节点或重检，不自动改为直连或降低规则。 |
 | `user_action_required` | 使用同一原生桥继续；系统要求生物认证、管理员确认时，完成验证后查询原状态。 |
