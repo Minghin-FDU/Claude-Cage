@@ -28,7 +28,10 @@ var patterns = []struct {
 	{regexp.MustCompile(`\b(?:[a-fA-F0-9]{24,}|[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})\b`), "[redacted id]"},
 	// Lima formats socket paths with Go's %#q, usually as backtick strings.
 	{regexp.MustCompile("(?i)`(?:[a-z]:[\\\\/]|/|\\\\\\\\)[^`\\r\\n]+`"), "`[home path]`"},
-	{regexp.MustCompile("(?i)[a-z]:[\\\\/][^\\r\\n\"'<>:`]+"), "[home path]"},
+	// Keep matching across chained Windows drive paths on the same line (such as
+	// QEMU command arguments) so stopping at ":" never strips the next path's
+	// drive letter and leaves ":\Users\..." exposed; also clean legacy fragments.
+	{regexp.MustCompile("(?i)(?:[a-z]|\\[home path\\]):[\\\\/](?:[^\\r\\n\"'<>:`]|:[\\\\/])+"), "[home path]"},
 	{regexp.MustCompile("(?i)/(?:Users|home|Volumes|mnt|media|private|tmp|var|opt|Applications|usr|etc|run)/[^\\r\\n\"'<>:`]+"), "[home path]"},
 	{regexp.MustCompile(`[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}`), "[email]"},
 	// IPv6 must precede IPv4 so mapped addresses are removed as a whole. These

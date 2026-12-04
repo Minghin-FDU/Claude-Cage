@@ -34,6 +34,107 @@ func TestRedactBacktickQuotedLimaSocketPaths(t *testing.T) {
 	}
 }
 
+func TestRedactMultipleWindowsPathsOnOneLine(t *testing.T) {
+	qemuLine := `{"level":"debug","msg":"qemu-system-x86_64.exe: [-L D:\\Cage\\resources\\runtime\\qemu\\share\\qemu -drive file=C:\\Users\\alice\\.claude-cage\\state\\lima\\inst\\diffdisk,if=virtio -drive file=C:\\Users\\alice\\.claude-cage\\state\\lima\\inst\\cidata.iso,format=raw -chardev socket,id=char-serial,path=C:\\Users\\alice\\.claude-cage\\state\\lima\\inst\\serial.sock,server=on,wait=off,logfile=C:\\Users\\alice\\.claude-cage\\state\\lima\\inst\\serial.log -serial chardev:char-serial]","time":"2026-12-04T17:11:24+08:00"}`
+	got := Redact(qemuLine)
+	for _, secret := range []string{"alice", ".claude-cage", "cidata.iso", "serial.log", "Cage"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("leaked %q in %s", secret, got)
+		}
+	}
+	for _, keep := range []string{`"level":"debug"`, ":char-serial]", `"time":"2026-12-04T17:11:24+08:00"`} {
+		if !strings.Contains(got, keep) {
+			t.Errorf("lost diagnostic context %q in %s", keep, got)
+		}
+	}
+	if Redact(got) != got {
+		t.Fatalf("repeated redaction changed output: %q -> %q", got, Redact(got))
+	}
+
+	for _, tc := range []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "single path keeps error after colon",
+			input: `open C:\Users\Test User\config.json: access is denied`,
+			want:  `open [home path]: access is denied`,
+		},
+		{
+			name:  "two bare paths with spaces before error colon",
+			input: `rename C:\Users\Test User\a.tmp D:\Users\Bob Smith\b.json: access is denied`,
+			want:  `rename [home path]: access is denied`,
+		},
+		{
+			name:  "two forward-slash windows paths in comma options",
+			input: `path=C:/Users/alice/a.sock,server=on,logfile=D:/Work/bob/b.log`,
+			want:  `path=[home path]`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Redact(tc.input)
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+			if Redact(got) != got {
+				t.Fatalf("repeated redaction changed output: %q -> %q", got, Redact(got))
+			}
+		})
+	}
+}
+
+func TestExportRedactsLegacyTruncatedWindowsPaths(t *testing.T) {
+	store := New(t.TempDir())
+	const legacyTime = "2026-12-04T09:11:24Z"
+	fixedNow, err := time.Parse(time.RFC3339, legacyTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.now = func() time.Time { return fixedNow.Add(time.Hour) }
+	if err := store.Clean(); err != nil {
+		t.Fatal(err)
+	}
+	legacyMsg := `{"level":"debug","msg":"[host]: [-drive file=[home path]:\\Users\\alice\\.claude-cage\\state\\lima\\inst\\[host] -chardev socket,id=char-serial,path=[home path]:\\Users\\bob\\.claude-cage\\state\\lima\\inst\\[host] -serial chardev:char-serial]"}`
+	var legacy bytes.Buffer
+	if err := json.NewEncoder(&legacy).Encode(Event{Time: legacyTime, Level: "debug", Source: "vm-hostagent", Message: legacyMsg}); err != nil {
+		t.Fatal(err)
+	}
+	writeRecord(t, filepath.Join(store.dir, "events.jsonl"), legacy.Bytes())
+	var bundle bytes.Buffer
+	if err := store.Export(&bundle, "test", nil, "offline"); err != nil {
+		t.Fatal(err)
+	}
+	archive, err := zip.NewReader(bytes.NewReader(bundle.Bytes()), int64(bundle.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var exported string
+	for _, file := range archive.File {
+		if file.Name != "logs/events.jsonl" {
+			continue
+		}
+		r, err := file.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, err := io.ReadAll(r)
+		r.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		exported = string(data)
+	}
+	for _, secret := range []string{"alice", "bob", ".claude-cage"} {
+		if strings.Contains(exported, secret) {
+			t.Errorf("export leaked %q: %s", secret, exported)
+		}
+	}
+	if !strings.Contains(exported, ":char-serial]") {
+		t.Fatalf("export lost diagnostic context: %s", exported)
+	}
+}
+
 const setupHint = "run 'cage agent call network.check --wait 5m' Locale=en_US.UTF-8"
 
 func TestRedactProxyAddresses(t *testing.T) {
