@@ -47,3 +47,29 @@ func TestAboutUsesLocalBuildAndAuthenticatedUpdateEgress(t *testing.T) {
 		t.Fatal("credentials leaked")
 	}
 }
+
+func TestEnvironmentCheckSharesTheAboutUpdateProfile(t *testing.T) {
+	s := testServer(t)
+	if got := s.appUpdateConfig(); got != s.configPath {
+		t.Fatalf("server profile: %q", got)
+	}
+	isolateUpdateEgress(t, s)
+	if got := s.appUpdateConfig(); got != s.appUpdateConfigPath {
+		t.Fatalf("app profile: %q", got)
+	}
+	var view environmentVersionView
+	if w := request(s, "GET", "/api/environment/versions", s.origin, "", true); w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &view) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	w := request(s, "POST", "/api/environment/versions/check", s.origin, "{}", true)
+	var check struct {
+		App appupdate.AboutCheck `json:"app"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &check) != nil {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	// The page shows one build: the controller's, as About reports it.
+	if check.App.Build != view.Build || view.Build.Version != version.Version || check.App.Release.Status != "failed" || check.App.CheckedAt == "" {
+		t.Fatalf("%+v %+v", check.App, view.Build)
+	}
+}

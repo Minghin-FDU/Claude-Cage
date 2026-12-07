@@ -18,28 +18,32 @@ import (
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 	"golang.org/x/crypto/ssh"
 )
 
-func TestGuestVersionSnapshotFiltersCodeServerOutput(t *testing.T) {
+// testPython3 finds the Python 3 the Linux guest probes need, or skips.
+func testPython3(t *testing.T) string {
+	t.Helper()
 	names := []string{"python3", "python"}
 	if runtime.GOOS == "windows" {
 		names = []string{"python", "python3"} // python3.exe may be a Windows Store alias.
 	}
-	var python string
 	for _, name := range names {
 		path, err := exec.LookPath(name)
 		if err == nil {
 			version, err := exec.Command(path, "--version").Output()
 			if err == nil && strings.HasPrefix(string(version), "Python 3.") {
-				python = path
-				break
+				return path
 			}
 		}
 	}
-	if python == "" {
-		t.Skip("Python 3 is required to exercise the Linux guest version probe")
-	}
+	t.Skip("Python 3 is required to exercise the Linux guest version probe")
+	return ""
+}
+
+func TestGuestVersionSnapshotFiltersCodeServerOutput(t *testing.T) {
+	python := testPython3(t)
 	_, script, _ := strings.Cut(guestVersionSnapshot, "\n")
 	script = strings.TrimSuffix(script, "\nCAGE_VERSIONS")
 	const mockTools = `
@@ -349,18 +353,425 @@ func TestToolUpdateDoesNotRestorePausedOrExpiredNetworking(t *testing.T) {
 
 func TestEnvironmentVersionRoutesRequireHostSession(t *testing.T) {
 	s := testServer(t)
-	for _, path := range []string{"/api/environment/versions", "/api/environment/update", "/api/environment/tools"} {
+	for _, path := range []string{"/api/environment/versions", "/api/environment/versions/check", "/api/environment/update", "/api/environment/tools"} {
 		method := "POST"
 		if strings.HasSuffix(path, "versions") {
 			method = "GET"
 		}
 		if w := request(s, method, path, s.origin, "{}", false); w.Code != 401 {
-			t.Fatalf("untrusted version action accepted: %d", w.Code)
+			t.Fatalf("untrusted version action accepted: %s %d", path, w.Code)
+		}
+	}
+	for _, origin := range []string{"", "https://untrusted.example"} {
+		if w := request(s, "POST", "/api/environment/versions/check", origin, "{}", true); w.Code != 403 {
+			t.Fatalf("cross-site version check %q accepted: %d", origin, w.Code)
 		}
 	}
 	w := request(s, "GET", "/api/environment/versions", s.origin, "", true)
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"status":"stopped"`) {
+	body := w.Body.String()
+	if w.Code != 200 || !strings.Contains(body, `"status":"stopped"`) || !strings.Contains(body, `"components_status":"stopped"`) || !strings.Contains(body, `"build":{"version":`) {
+		t.Fatal(w.Code, body)
+	}
+}
+
+// isolateUpdateEgress keeps update checks from reaching the network: the host
+// route meets a closed proxy and the app profile names no Cage proxy.
+func isolateUpdateEgress(t *testing.T, s *Server) {
+	t.Helper()
+	// Proxy lookup prefers the lowercase name, so isolate both spellings from the host.
+	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+	t.Setenv("https_proxy", "http://127.0.0.1:1")
+	t.Setenv("NO_PROXY", "")
+	t.Setenv("no_proxy", "")
+	s.appUpdateConfigPath = filepath.Join(t.TempDir(), "not-configured.json")
+}
+
+func TestEnvironmentVersionCheckWhileStoppedKeepsAppResult(t *testing.T) {
+	s := testServer(t)
+	isolateUpdateEgress(t, s)
+	w := request(s, "POST", "/api/environment/versions/check", s.origin, "{}", true)
+	var check environmentCheck
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &check) != nil {
 		t.Fatal(w.Code, w.Body.String())
+	}
+	if check.VMRunning || check.ComponentsStatus != "stopped" || check.ToolsStatus != "unknown" || check.ToolsReason != reasonEnvironmentStopped ||
+		check.ClaudeDesktopStatus != "unknown" || check.ClaudeDesktop.Reason != reasonEnvironmentStopped || check.CheckedAt == "" {
+		t.Fatalf("%s", w.Body.String())
+	}
+	if check.App.Release.Status != "failed" || check.App.Source.Status != "failed" || check.App.Build.Version != version.Version || check.Build != check.App.Build {
+		t.Fatalf("app result not kept: %s", w.Body.String())
+	}
+	for name, managed := range cage.RequiredToolVersions() {
+		if tool := check.Tools[name]; tool.Required != managed || tool.Status != "unknown" || tool.Reason != reasonEnvironmentStopped {
+			t.Fatalf("%s: %+v", name, tool)
+		}
+	}
+	if strings.Contains(w.Body.String(), "secret") {
+		t.Fatal("credentials leaked")
+	}
+}
+
+func TestInstalledToolVersionParsing(t *testing.T) {
+	for _, test := range []struct{ name, output, want string }{
+		{"code_server", "4.145.0 2cb3ad3e258891fbb51001ba465c2348d5021644 with Code 1.145.0", "4.145.0"},
+		{"claude", "2.0.50 (Claude Code)", "2.0.50"},
+		{"mise", "2026.10.25 linux-x64 (2026-10-25)", "2026.10.25"},
+		{"gh", "gh version 2.103.3 (2026-11-20)\nhttps://github.com/cli/cli/releases/tag/v2.103.3", "2.103.3"},
+		{"proxy", "v1.19.15", "1.19.15"},
+		{"code_server", "4.145.0-rc.1", "4.145.0-rc.1"},
+		{"gh", "", ""},
+		{"gh", "gh version", ""},
+		{"claude", "error: x", ""},
+		{"chromium", "Chromium 156.0.8078.129 built on Debian", ""},
+	} {
+		if got := installedVersion(test.name, test.output); got != test.want {
+			t.Errorf("%s %q: got %q, want %q", test.name, test.output, got, test.want)
+		}
+	}
+}
+
+func TestManagedToolStatusComparesNumerically(t *testing.T) {
+	managed := cage.RequiredToolVersions()
+	for _, test := range []struct{ name, output, managed, status, latest, reason string }{
+		{"code_server", "4.99.0 abc with Code 1.99.0", "4.145.0", "update_available", "4.145.0", ""},
+		{"proxy", "v2.103.3", "2.103.3", "current", "2.103.3", ""},
+		{"gh", "gh version 2.104.0 (2026-12-01)", "2.103.3", "current", "2.103.3", ""},
+		{"mise", "2026.10.25 linux-x64 (2026-10-25)", "2026.10.25", "current", "2026.10.25", ""},
+		{"code_server", "", "4.145.0", "unknown", "", reasonInstalledUnknown},
+		{"claude", "2.0.50 (Claude Code)", managed["claude"], "unchecked", "", ""},
+		{"chromium", "Chromium 156.0.8078.129", managed["chromium"], "unchecked", "", ""},
+	} {
+		status, latest, reason := managedToolStatus(test.name, test.output, test.managed)
+		if status != test.status || latest != test.latest || reason != test.reason {
+			t.Errorf("%s %q vs %q: %q %q %q", test.name, test.output, test.managed, status, latest, reason)
+		}
+	}
+}
+
+func TestToolsSummaryCountsOnlyWhatTheToolsUpdateInstalls(t *testing.T) {
+	tools := func(statuses map[string]string) map[string]toolVersion {
+		result := map[string]toolVersion{}
+		for name := range cage.RequiredToolVersions() {
+			result[name] = toolVersion{Status: "current"}
+		}
+		for name, status := range statuses {
+			result[name] = toolVersion{Status: status}
+		}
+		return result
+	}
+	for _, test := range []struct {
+		name     string
+		statuses map[string]string
+		status   string
+		count    int
+	}{
+		{"all current", nil, "current", 0},
+		{"one update", map[string]string{"gh": "update_available"}, "update_available", 1},
+		{"updates and unknown", map[string]string{"gh": "update_available", "mise": "update_available", "code_server": "unknown"}, "update_available", 2},
+		{"unknown", map[string]string{"code_server": "unknown"}, "unknown", 0},
+		{"awaiting online check", map[string]string{"chromium": "unchecked"}, "", 0},
+		{"proxy ships with the app", map[string]string{"proxy": "update_available"}, "current", 0},
+	} {
+		if status, count := summarizeTools(tools(test.statuses)); status != test.status || count != test.count {
+			t.Errorf("%s: %q %d", test.name, status, count)
+		}
+	}
+}
+
+// scriptGuest answers every script with one reply and records what ran.
+type scriptGuest struct {
+	Guest
+	scripts []string
+	reply   []byte
+	err     error
+}
+
+func (g *scriptGuest) Run(_ context.Context, script string) ([]byte, error) {
+	g.scripts = append(g.scripts, script)
+	return g.reply, g.err
+}
+
+func upstreamTestCheck() environmentCheck {
+	tools := map[string]toolVersion{}
+	for name, managed := range cage.RequiredToolVersions() {
+		tools[name] = toolVersion{Required: managed, Status: "unchecked"}
+	}
+	set := func(name, current, status, latest, reason string) {
+		e := tools[name]
+		e.Current, e.Status, e.Latest, e.Reason = current, status, latest, reason
+		tools[name] = e
+	}
+	set("code_server", "4.145.0 abc with Code 1.145.0", "current", "4.145.0", "")
+	set("mise", "2026.1.1 linux-x64", "update_available", "2026.10.25", "")
+	set("gh", "", "unknown", "", reasonInstalledUnknown)
+	set("chromium", "Chromium 156.0.8078.79 built on Debian", "unchecked", "", "")
+	set("claude", "2.0.50 (Claude Code)", "unchecked", "", "")
+	return environmentCheck{environmentVersionView: environmentVersionView{VMRunning: true, ComponentsStatus: "current", Tools: tools}}
+}
+
+func TestUpstreamCheckIsolatesEachItem(t *testing.T) {
+	s := testServer(t)
+	for _, test := range []struct {
+		name       string
+		running    bool
+		components string
+		guest      *scriptGuest
+		reason     string
+		probed     bool
+	}{
+		{"guest error", true, "current", &scriptGuest{err: errors.New("connection closed")}, reasonGuestUnreadable, true},
+		{"invalid reply", true, "current", &scriptGuest{reply: []byte("not json")}, reasonGuestUnreadable, true},
+		{"components pending", true, "update_required", &scriptGuest{}, reasonComponentsPending, false},
+		{"recovery pending", true, "recovery_required", &scriptGuest{}, reasonComponentsPending, false},
+		{"components unreadable", true, "unknown", &scriptGuest{}, reasonGuestUnreadable, false},
+		{"stopped", false, "stopped", &scriptGuest{}, reasonEnvironmentStopped, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			check := upstreamTestCheck()
+			check.VMRunning, check.ComponentsStatus = test.running, test.components
+			s.checkUpstream(context.Background(), test.guest, &check)
+			if test.probed != (len(test.guest.scripts) == 1) {
+				t.Fatalf("probe ran %d times", len(test.guest.scripts))
+			}
+			// The test server's business network is closed: npm is never asked.
+			if test.probed && !strings.HasPrefix(test.guest.scripts[0], "CAGE_QUERY_REGISTRY=0 ") {
+				t.Fatalf("registry query with a closed network: %.60q", test.guest.scripts[0])
+			}
+			for _, name := range []string{"chromium", "claude"} {
+				if e := check.Tools[name]; e.Status != "unknown" || e.Reason != test.reason || e.Latest != "" {
+					t.Fatalf("%s: %+v", name, e)
+				}
+			}
+			if e := check.Tools["code_server"]; e.Status != "current" || e.Latest != "4.145.0" {
+				t.Fatalf("local answer lost: %+v", e)
+			}
+			if e := check.Tools["mise"]; e.Status != "update_available" || e.Latest != "2026.10.25" {
+				t.Fatalf("local answer lost: %+v", e)
+			}
+			if e := check.Tools["gh"]; e.Status != "unknown" || e.Reason != reasonInstalledUnknown {
+				t.Fatalf("local answer lost: %+v", e)
+			}
+			if check.ToolsStatus != "update_available" || check.UpdatableCount != 1 || check.ToolsReason != test.reason ||
+				check.ClaudeDesktopStatus != "unknown" || check.ClaudeDesktop.Reason != test.reason {
+				t.Fatalf("%+v", check)
+			}
+		})
+	}
+}
+
+// Real apt-cache policy output, rearranged: the Debian index offers a newer
+// Chromium through mirror+file sources, and Claude Desktop is current.
+const aptPolicyNewerChromium = `chromium:
+  Installed: 156.0.8078.79-1~deb13u1
+  Candidate: 156.0.8078.129-1~deb13u1
+  Version table:
+     156.0.8078.129-1~deb13u1 500
+        500 mirror+file:/etc/apt/mirrors/debian-security.list trixie-security/main amd64 Packages
+ *** 156.0.8078.79-1~deb13u1 500
+        500 mirror+file:/etc/apt/mirrors/debian.list trixie/main amd64 Packages
+        100 /var/lib/dpkg/status
+claude-desktop:
+  Installed: 18.35363.2
+  Candidate: 18.35363.2
+  Version table:
+ *** 18.35363.2 500
+        500 https://apt.example.org/claude-desktop stable/main amd64 Packages
+        100 /var/lib/dpkg/status
+     18.19841.1 500
+        500 https://apt.example.org/claude-desktop stable/main amd64 Packages
+`
+
+// Only dpkg's status knows Chromium, and Claude Desktop is not a package.
+const aptPolicyStatusOnly = `chromium:
+  Installed: 156.0.8078.79-1~deb13u1
+  Candidate: 156.0.8078.79-1~deb13u1
+  Version table:
+ *** 156.0.8078.79-1~deb13u1 100
+        100 /var/lib/dpkg/status
+`
+
+// The index offers Claude Desktop, but it is not installed.
+const aptPolicyDesktopAbsent = `chromium:
+  Installed: 156.0.8078.129-1~deb13u1
+  Candidate: 156.0.8078.129-1~deb13u1
+  Version table:
+ *** 156.0.8078.129-1~deb13u1 500
+        500 mirror+file:/etc/apt/mirrors/debian-security.list trixie-security/main amd64 Packages
+        100 /var/lib/dpkg/status
+claude-desktop:
+  Installed: (none)
+  Candidate: 18.35363.2
+  Version table:
+     18.35363.2 500
+        500 https://apt.example.org/claude-desktop stable/main amd64 Packages
+`
+
+func TestGuestUpstreamProbeReadsTheAPTIndexWithoutChangingIt(t *testing.T) {
+	python := testPython3(t)
+	for _, word := range []string{"sudo", "apt-get", "'install'", "'upgrade'", "/etc/workbench"} {
+		if strings.Contains(guestUpstreamScript, word) {
+			t.Fatalf("read-only probe mentions %q", word)
+		}
+	}
+	if !strings.HasPrefix(guestUpstreamProbe(true), "CAGE_QUERY_REGISTRY=1 ") || !strings.HasPrefix(guestUpstreamProbe(false), "CAGE_QUERY_REGISTRY=0 ") {
+		t.Fatal("registry flag missing")
+	}
+	_, script, _ := strings.Cut(guestUpstreamScript, "\n")
+	script = strings.TrimSuffix(script, "\nCAGE_UPSTREAM")
+	// Every command the probe starts is recorded; anything but the three
+	// read-only queries fails the run.
+	const harness = `
+import atexit,json,os,shutil,subprocess,sys
+real_run=subprocess.run
+calls=[]
+def fake_run(args, **kwargs):
+    call={'args':list(args)}
+    calls.append(call)
+    if args[:2]==['apt-cache','policy']:
+        return subprocess.CompletedProcess(args,0,os.environ['TEST_APT_POLICY'],'')
+    if args[:2]==['dpkg','--compare-versions']:
+        if shutil.which('dpkg'):
+            return real_run(args, **kwargs)
+        return subprocess.CompletedProcess(args,0 if args[2]!=args[4] else 1,'','')
+    if args[:2]==['npm','view']:
+        call['cache']=next(a[len('--cache='):] for a in args if a.startswith('--cache='))
+        call['cache_existed']=os.path.isdir(call['cache'])
+        return subprocess.CompletedProcess(args,0,'"2.1.9"\n','')
+    raise AssertionError('unexpected command: %r' % (args,))
+subprocess.run=fake_run
+def report():
+    for call in calls:
+        if 'cache' in call: call['cache_removed']=not os.path.exists(call['cache'])
+    sys.stderr.write(json.dumps(calls))
+atexit.register(report)
+`
+	type call struct {
+		Args         []string `json:"args"`
+		CacheExisted bool     `json:"cache_existed"`
+		CacheRemoved bool     `json:"cache_removed"`
+	}
+	probe := func(t *testing.T, policy string, registry bool) (environmentCheck, []call) {
+		t.Helper()
+		cmd := exec.Command(python, "-c", harness+script)
+		flag := "0"
+		if registry {
+			flag = "1"
+		}
+		cmd.Env = append(os.Environ(), "TEST_APT_POLICY="+policy, "CAGE_QUERY_REGISTRY="+flag)
+		var stderr strings.Builder
+		cmd.Stderr = &stderr
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("probe: %v\n%s", err, stderr.String())
+		}
+		var calls []call
+		if err := json.Unmarshal([]byte(stderr.String()), &calls); err != nil {
+			t.Fatalf("calls: %v\n%s", err, stderr.String())
+		}
+		// The real output goes through the same decoding as a guest answer.
+		snapshot, err := probeUpstream(context.Background(), &scriptGuest{reply: out}, registry)
+		if err != nil {
+			t.Fatalf("%v: %s", err, out)
+		}
+		check := upstreamTestCheck()
+		applyUpstream(&check, snapshot, nil, "")
+		return check, calls
+	}
+	heads := func(calls []call) []string {
+		var result []string
+		for _, c := range calls {
+			result = append(result, strings.Join(c.Args[:min(2, len(c.Args))], " "))
+		}
+		return result
+	}
+
+	t.Run("network open", func(t *testing.T) {
+		check, calls := probe(t, aptPolicyNewerChromium, true)
+		if got := strings.Join(heads(calls), ","); got != "apt-cache policy,dpkg --compare-versions,npm view" {
+			t.Fatalf("commands: %s", got)
+		}
+		if got := strings.Join(calls[0].Args, " "); got != "apt-cache policy chromium claude-desktop" {
+			t.Fatal(got)
+		}
+		if got := strings.Join(calls[1].Args, " "); got != "dpkg --compare-versions 156.0.8078.129-1~deb13u1 gt 156.0.8078.79-1~deb13u1" {
+			t.Fatal(got)
+		}
+		npm := strings.Join(calls[2].Args, " ")
+		for _, option := range []string{"--registry=https://registry.npmjs.org", "--logs-max=0", "--update-notifier=false", "--fetch-retries=0", "@anthropic-ai/claude-code@latest"} {
+			if !strings.Contains(npm, option) {
+				t.Fatalf("npm without %s: %s", option, npm)
+			}
+		}
+		if !calls[2].CacheExisted || !calls[2].CacheRemoved {
+			t.Fatalf("npm cache was not a removed temporary directory: %+v", calls[2])
+		}
+		if e := check.Tools["chromium"]; e.Status != "update_available" || e.Latest != "156.0.8078.129-1~deb13u1" || e.Reason != "" {
+			t.Fatalf("chromium: %+v", e)
+		}
+		if e := check.Tools["claude"]; e.Status != "update_available" || e.Latest != "2.1.9" {
+			t.Fatalf("claude: %+v", e)
+		}
+		if check.ClaudeDesktopStatus != "current" || check.ClaudeDesktop.Latest != "18.35363.2" || check.ClaudeDesktop.Reason != "" {
+			t.Fatalf("desktop: %+v %+v", check.ClaudeDesktopStatus, check.ClaudeDesktop)
+		}
+		if check.ToolsStatus != "update_available" || check.UpdatableCount != 3 || check.ToolsReason != "" {
+			t.Fatalf("summary: %q %d %q", check.ToolsStatus, check.UpdatableCount, check.ToolsReason)
+		}
+	})
+	t.Run("network closed", func(t *testing.T) {
+		check, calls := probe(t, aptPolicyNewerChromium, false)
+		if got := strings.Join(heads(calls), ","); got != "apt-cache policy,dpkg --compare-versions" {
+			t.Fatalf("commands: %s", got)
+		}
+		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryClosed {
+			t.Fatalf("claude: %+v", e)
+		}
+		if e := check.Tools["chromium"]; e.Status != "update_available" {
+			t.Fatalf("chromium: %+v", e)
+		}
+	})
+	t.Run("status only", func(t *testing.T) {
+		check, _ := probe(t, aptPolicyStatusOnly, false)
+		if e := check.Tools["chromium"]; e.Status != "unknown" || e.Reason != reasonIndexMissing {
+			t.Fatalf("chromium: %+v", e)
+		}
+		if check.ClaudeDesktopStatus != "not_installed" {
+			t.Fatalf("desktop: %q", check.ClaudeDesktopStatus)
+		}
+	})
+	t.Run("desktop not installed", func(t *testing.T) {
+		check, calls := probe(t, aptPolicyDesktopAbsent, false)
+		if len(calls) != 1 {
+			t.Fatalf("commands: %v", heads(calls))
+		}
+		if e := check.Tools["chromium"]; e.Status != "current" || e.Latest != "156.0.8078.129-1~deb13u1" {
+			t.Fatalf("chromium: %+v", e)
+		}
+		if check.ClaudeDesktopStatus != "not_installed" {
+			t.Fatalf("desktop: %q", check.ClaudeDesktopStatus)
+		}
+	})
+}
+
+func TestEnvironmentCheckReasonsAreTranslatable(t *testing.T) {
+	catalogs, err := filepath.Glob(filepath.Join("..", "..", "ui", "src", "locales", "*.json"))
+	if err != nil || len(catalogs) != 14 {
+		t.Fatalf("catalogs: %v %v", catalogs, err)
+	}
+	for _, path := range catalogs {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var catalog map[string]string
+		if err := json.Unmarshal(data, &catalog); err != nil {
+			t.Fatal(path, err)
+		}
+		for _, reason := range []string{reasonEnvironmentStopped, reasonComponentsPending, reasonGuestUnreadable, reasonIndexMissing, reasonRegistryClosed, reasonRegistryFailed, reasonInstalledUnknown} {
+			if strings.TrimSpace(catalog[reason]) == "" {
+				t.Errorf("%s does not translate %q", filepath.Base(path), reason)
+			}
+		}
 	}
 }
 

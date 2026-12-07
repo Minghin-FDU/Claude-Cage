@@ -406,6 +406,14 @@ export const backendMessageKeys = [
   "未找到官方 Claude Code CLI，请先在环境中安装后重试",
   "至少保留一个 Desktop 实例，不能删除最后一个",
   "默认 Desktop 已删除，请从实例列表打开其他 Desktop",
+  // Environment version check reasons (internal/workbench/environment_versions.go)
+  "环境未运行，启动后可检查环境工具与 Claude Desktop。",
+  "环境组件需要更新或恢复，完成后可检查环境工具与 Claude Desktop。",
+  "环境版本暂时无法读取，请恢复连接后重试。",
+  "环境的软件源索引中没有可比较的版本，更新环境工具后会刷新索引。",
+  "外网未开启，无法查询 Claude Code 的最新版本。",
+  "无法查询 Claude Code 的最新版本，请稍后重试。",
+  "无法读取已安装的版本。",
 ];
 
 function unquoteGo(raw) {

@@ -818,6 +818,14 @@ button.large {
 .environment-tool-table { width: 100%; border-collapse: collapse; font-size: 12px; margin: 12px 0; }
 .environment-tool-table th, .environment-tool-table td { padding: 8px 4px; text-align: left; overflow-wrap: anywhere; border-bottom: 1px solid var(--border, #dedede); }
 .environment-version-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 14px 0; }
+.environment-version-check { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; margin: 12px 0 4px; }
+.environment-release-notice { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--accent); border-radius: 8px; }
+.environment-release-notice > strong { display: block; color: var(--strong); }
+.environment-release-notice p { margin: 6px 0 0; overflow-wrap: anywhere; }
+.environment-release-notice a { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--accent); }
+.environment-update-action { display: inline-flex; align-items: center; gap: 6px; }
+.environment-update-hint { color: var(--muted); font-size: 0.8571rem; }
+.environment-update-hint.attention { color: var(--accent); font-weight: 550; }
 .environment-update-banner { position: absolute; z-index: 8; top: 8px; left: 16px; right: 16px; padding: 10px 14px; display: flex; align-items: center; gap: 12px; justify-content: space-between; background: var(--surface, #fff); border: 1px solid var(--border, #dedede); border-radius: 8px; font-size: 13px; }
 .terminal-view {
   padding: 18px 20px 13px;

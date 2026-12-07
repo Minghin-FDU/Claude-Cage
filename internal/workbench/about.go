@@ -12,9 +12,14 @@ func (s *Server) appAbout(w http.ResponseWriter, r *http.Request) {
 		jsonReply(w, version.CurrentBuild())
 		return
 	}
-	path := s.appUpdateConfigPath
-	if path == "" {
-		path = s.configPath
+	jsonReply(w, appupdate.CheckAbout(r.Context(), s.appUpdateConfig()))
+}
+
+// appUpdateConfig names the profile whose network settings update checks use:
+// the app profile a desktop gateway was given, otherwise this server's.
+func (s *Server) appUpdateConfig() string {
+	if s.appUpdateConfigPath != "" {
+		return s.appUpdateConfigPath
 	}
-	jsonReply(w, appupdate.CheckAbout(r.Context(), path))
+	return s.configPath
 }

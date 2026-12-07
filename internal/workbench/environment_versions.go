@@ -6,16 +6,34 @@ import (
 	"errors"
 	"net/http"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/host"
 	"github.com/Lee-xeo/Claude-Cage/internal/managedproxy"
+	"github.com/Lee-xeo/Claude-Cage/internal/version"
 )
 
 var errGuestUpdateRequired = errors.New("环境组件需要更新，请先保存浏览器和编辑器中的修改。工作台终端与磁盘保留，编辑器内终端可能结束。")
 var errGuestRecoveryRequired = errors.New("环境组件清单缺失或上次更新中断，请重新启动环境以重建组件清单；恢复期间外网保持关闭。")
+
+// environmentQueryTimeout bounds version requests below the 30-second
+// response-header timeout of the desktop and remote gateways, so a slow guest
+// or update source ends in an answer instead of a gateway error.
+const environmentQueryTimeout = 25 * time.Second
+
+// Reasons the UI translates through backendMessageKeys.
+const (
+	reasonEnvironmentStopped = "环境未运行，启动后可检查环境工具与 Claude Desktop。"
+	reasonComponentsPending  = "环境组件需要更新或恢复，完成后可检查环境工具与 Claude Desktop。"
+	reasonGuestUnreadable    = "环境版本暂时无法读取，请恢复连接后重试。"
+	reasonIndexMissing       = "环境的软件源索引中没有可比较的版本，更新环境工具后会刷新索引。"
+	reasonRegistryClosed     = "外网未开启，无法查询 Claude Code 的最新版本。"
+	reasonRegistryFailed     = "无法查询 Claude Code 的最新版本，请稍后重试。"
+	reasonInstalledUnknown   = "无法读取已安装的版本。"
+)
 
 // Environments not yet updated keep these files under their former names.
 const guestConnectionSnapshot = `sudo cat /etc/workbench/browser-control.json 2>/dev/null || sudo cat /etc/claude-cage/browser-control.json; printf '\n'; cat "$HOME/.config/workbench/browser-password" 2>/dev/null || cat "$HOME/.config/claude-cage/browser-password"; printf '\n'; if sudo test -e /etc/workbench/components.updating || sudo test -e /etc/claude-cage/components.updating; then printf '{"updating":true}'; elif sudo test -f /etc/workbench/components.json; then sudo cat /etc/workbench/components.json; elif sudo test -f /etc/claude-cage/components.json; then sudo cat /etc/claude-cage/components.json; else printf 'null'; fi; if sudo test -e /etc/workbench/components.updating || sudo test -e /etc/claude-cage/components.updating; then printf '\nupdating'; fi`
@@ -58,6 +76,11 @@ type componentVersions struct {
 type toolVersion struct {
 	Current  string `json:"current"`
 	Required string `json:"required"`
+	Latest   string `json:"latest,omitempty"`
+	// Status is current, update_available or unknown; unchecked awaits the
+	// online check, and no status means not compared.
+	Status string `json:"status,omitempty"`
+	Reason string `json:"reason,omitempty"`
 }
 
 const guestVersionSnapshot = `python3 - <<'CAGE_VERSIONS'
@@ -74,7 +97,7 @@ if updating:
  manifest=manifest if isinstance(manifest,dict) else {}
  manifest['updating']=True
 versions={}
-env={**os.environ,'DISABLE_AUTOUPDATER':'1','PATH':str(Path.home()/'.local/bin')+':'+os.environ.get('PATH','')}
+env={**os.environ,'DISABLE_AUTOUPDATER':'1','MISE_DISABLE_UPDATE_WARNING':'1','PATH':str(Path.home()/'.local/bin')+':'+os.environ.get('PATH','')}
 code_server_version=re.compile(r'^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.+-]+)?(?:\s|$)')
 # code-server reads a config even for --version. Use an existing, empty file
 # so a version query neither creates nor depends on the user's config.
@@ -90,10 +113,30 @@ for name,args in {'chromium':['/usr/bin/chromium','--version'],'code_server':['c
 print(json.dumps({'manifest':manifest,'tools':versions}))
 CAGE_VERSIONS`
 
-// Version commands run only for this explicit request, never in status polling.
+type environmentVersionView struct {
+	VMRunning        bool               `json:"vm_running"`
+	Busy             bool               `json:"busy"`
+	Components       componentVersions  `json:"components"`
+	ComponentsStatus string             `json:"components_status"`
+	Controller       ControllerIdentity `json:"controller"`
+	// Build is this controller's executable, as /api/client/about reports it.
+	Build              version.Build          `json:"build"`
+	Tools              map[string]toolVersion `json:"tools"`
+	ToolsStatus        string                 `json:"tools_status,omitempty"`
+	UpdatableCount     int                    `json:"updatable_count,omitempty"`
+	ToolsUpdateAllowed bool                   `json:"tools_update_allowed"`
+	Error              string                 `json:"error"`
+}
+
+// Version commands run only for this explicit request, never in status
+// polling, and never leave the environment.
 func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
-	ctx, cancel := context.WithTimeout(r.Context(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), environmentQueryTimeout)
 	defer cancel()
+	jsonReply(w, s.environmentVersionView(ctx))
+}
+
+func (s *Server) environmentVersionView(ctx context.Context) environmentVersionView {
 	running := s.vmRunning()
 	components := componentVersions{Status: "stopped", Required: cage.RequiredGuestManifest()}
 	tools := map[string]toolVersion{}
@@ -112,7 +155,7 @@ func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil || json.Unmarshal(data, &snapshot) != nil {
 			components.Status = "unknown"
-			detail = "环境版本暂时无法读取，请恢复连接后重试。"
+			detail = reasonGuestUnreadable
 		} else {
 			components.Current = snapshot.Manifest
 			components.UpdateRequired = snapshot.Manifest == nil || !snapshot.Manifest.Current()
@@ -128,6 +171,11 @@ func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
 			for name, current := range snapshot.Tools {
 				entry := tools[name]
 				entry.Current = current
+				tools[name] = entry
+			}
+			for name, managed := range cage.RequiredToolVersions() {
+				entry := tools[name]
+				entry.Status, entry.Latest, entry.Reason = managedToolStatus(name, entry.Current, managed)
 				tools[name] = entry
 			}
 		}
@@ -151,12 +199,82 @@ func (s *Server) environmentVersions(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	tools["proxy"] = toolVersion{Current: proxy.Version, Required: requiredProxy}
+	if proxy.Version != "" && requiredProxy != "" {
+		entry := tools["proxy"]
+		entry.Status, entry.Latest, entry.Reason = managedToolStatus("proxy", proxy.Version, requiredProxy)
+		tools["proxy"] = entry
+	}
 	s.mu.Lock()
 	busy := s.jobs.snapshot().Running
 	allowed := s.toolsNetworkAllowedLocked()
 	identity := s.identity
 	s.mu.Unlock()
-	jsonReply(w, map[string]any{"vm_running": running, "busy": busy, "components": components, "controller": identity, "tools": tools, "tools_update_allowed": allowed && components.Status == "current" && !busy, "error": detail})
+	view := environmentVersionView{VMRunning: running, Busy: busy, Components: components, ComponentsStatus: components.Status, Controller: identity,
+		Build: version.CurrentBuild(), Tools: tools, ToolsUpdateAllowed: allowed && components.Status == "current" && !busy, Error: detail}
+	view.ToolsStatus, view.UpdatableCount = summarizeTools(tools)
+	return view
+}
+
+// versionField is what cage_tool_version in guest-tools.sh accepts.
+var versionField = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
+
+// installedVersion reads a version as guest-tools.sh does before an update:
+// the first field of a --version line, or the third of "gh version".
+func installedVersion(name, output string) string {
+	line, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
+	fields := strings.Fields(line)
+	if name == "gh" && len(fields) >= 3 && fields[0] == "gh" && fields[1] == "version" {
+		fields = fields[2:]
+	}
+	if len(fields) == 0 || !versionField.MatchString(fields[0]) {
+		return ""
+	}
+	return strings.TrimPrefix(fields[0], "v")
+}
+
+// managedToolStatus compares numerically with the version Cage installs. A
+// managed entry that is not a version (Chromium, Claude Code) needs the
+// online check.
+func managedToolStatus(name, output, managed string) (status, latest, reason string) {
+	want := installedVersion("", managed)
+	if want == "" {
+		return "unchecked", "", ""
+	}
+	have := installedVersion(name, output)
+	switch {
+	case have == "":
+		return "unknown", "", reasonInstalledUnknown
+	case version.AtLeast(have, want):
+		return "current", want, ""
+	}
+	return "update_available", want, ""
+}
+
+// summarizeTools counts what 更新环境工具 installs: the managed set, without the
+// proxy core that ships with the app. No status means some answers await the
+// online check.
+func summarizeTools(tools map[string]toolVersion) (string, int) {
+	updatable, unknown, unchecked := 0, false, false
+	for name := range cage.RequiredToolVersions() {
+		switch tools[name].Status {
+		case "update_available":
+			updatable++
+		case "current":
+		case "unknown":
+			unknown = true
+		default:
+			unchecked = true
+		}
+	}
+	switch {
+	case updatable > 0:
+		return "update_available", updatable
+	case unknown:
+		return "unknown", 0
+	case unchecked:
+		return "", 0
+	}
+	return "current", 0
 }
 
 // setGuestUpdateLocked records whether the guest components must be updated.
