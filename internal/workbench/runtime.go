@@ -643,6 +643,7 @@ func (s *Server) stopEnvironment() (returned error) {
 		}
 	}
 	if client, err := s.gateClient(); err == nil {
+		s.endRegistryQueries()
 		if state, e := client.Close(context.Background(), "环境正在停止"); e == nil {
 			s.publishGate(state)
 		}

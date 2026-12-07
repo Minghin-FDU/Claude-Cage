@@ -12,11 +12,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/Lee-xeo/Claude-Cage/internal/appupdate"
 	"github.com/Lee-xeo/Claude-Cage/internal/cage"
 	"github.com/Lee-xeo/Claude-Cage/internal/version"
 	"golang.org/x/crypto/ssh"
@@ -438,12 +441,69 @@ func TestManagedToolStatusComparesNumerically(t *testing.T) {
 		{"gh", "gh version 2.104.0 (2026-12-01)", "2.103.3", "current", "2.103.3", ""},
 		{"mise", "2026.10.25 linux-x64 (2026-10-25)", "2026.10.25", "current", "2026.10.25", ""},
 		{"code_server", "", "4.145.0", "unknown", "", reasonInstalledUnknown},
+		// dpkg orders these as the tools update will: a suffix after "-" is a
+		// Debian revision, and 3+9 is not the number 39.
+		{"code_server", "4.145.0-rc.1", "4.145.0", "current", "4.145.0", ""},
+		{"gh", "gh version 1.2.3+9 (2026-12-01)", "1.2.4", "update_available", "1.2.4", ""},
 		{"claude", "2.0.50 (Claude Code)", managed["claude"], "unchecked", "", ""},
 		{"chromium", "Chromium 156.0.8078.129", managed["chromium"], "unchecked", "", ""},
 	} {
 		status, latest, reason := managedToolStatus(test.name, test.output, test.managed)
 		if status != test.status || latest != test.latest || reason != test.reason {
 			t.Errorf("%s %q vs %q: %q %q %q", test.name, test.output, test.managed, status, latest, reason)
+		}
+	}
+}
+
+// TestToolStatusPredictsTheToolsUpdate runs what guest-tools.sh runs before
+// it installs, cage_tool_version and dpkg --compare-versions, on the inputs
+// managedToolStatus reads, and requires the same decision.
+func TestToolStatusPredictsTheToolsUpdate(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("guest-tools.sh runs in the Linux environment")
+	}
+	dpkg, err := exec.LookPath("dpkg")
+	if err != nil {
+		t.Skip("dpkg is not installed")
+	}
+	source, err := os.ReadFile(filepath.Join("..", "cage", "guest-tools.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, function, ok := strings.Cut(string(source), "\ncage_tool_version() {\n")
+	function, _, found := strings.Cut(function, "\n}\n")
+	if !ok || !found {
+		t.Fatal("cage_tool_version not found in guest-tools.sh")
+	}
+	function = "cage_tool_version() {\n" + function + "\n}\n"
+	for _, test := range []struct{ output, managed string }{
+		{"4.145.0-rc.1", "4.145.0"},
+		{"1.2.3+9", "1.2.4"},
+		{"1.2.3+9", "1.2.3"},
+		{"v2.103.3", "2.103.3"},
+		{"4.99.0 abc with Code 1.99.0", "4.145.0"},
+		{"2026.10.25 linux-x64 (2026-10-25)", "2026.1.1"},
+		{"2.0.50 (Claude Code)", "2.1.9"},
+		{"2.10.0 (Claude Code)", "2.9.9"},
+		{"1.0.0~rc1", "1.0.0"},
+		{"not a version", "1.0.0"},
+	} {
+		cmd := exec.Command("bash", "--noprofile", "--norc", "-c", function+`printf '%s\n' "$1" | cage_tool_version`, "bash", test.output)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("cage_tool_version %q: %v", test.output, err)
+		}
+		current := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
+		if have := installedVersion("code_server", test.output); have != current {
+			t.Fatalf("%q: installedVersion %q, cage_tool_version %q", test.output, have, current)
+		}
+		status, _, _ := managedToolStatus("code_server", test.output, test.managed)
+		skips := current != "" && exec.Command(dpkg, "--compare-versions", current, "ge", test.managed).Run() == nil
+		if want := map[bool]string{true: "current", false: "update_available"}[skips]; current != "" && status != want {
+			t.Errorf("%q vs %s: status %q, but the tools update would decide %q", test.output, test.managed, status, want)
+		}
+		if current == "" && status != "unknown" {
+			t.Errorf("%q: status %q without a version", test.output, status)
 		}
 	}
 }
@@ -533,9 +593,9 @@ func TestUpstreamCheckIsolatesEachItem(t *testing.T) {
 			if test.probed != (len(test.guest.scripts) == 1) {
 				t.Fatalf("probe ran %d times", len(test.guest.scripts))
 			}
-			// The test server's business network is closed: npm is never asked.
-			if test.probed && !strings.HasPrefix(test.guest.scripts[0], "CAGE_QUERY_REGISTRY=0 ") {
-				t.Fatalf("registry query with a closed network: %.60q", test.guest.scripts[0])
+			// A failed index read ends the check; npm is never asked.
+			if test.probed && test.guest.scripts[0] != guestAPTProbe {
+				t.Fatalf("not the index probe: %.60q", test.guest.scripts[0])
 			}
 			for _, name := range []string{"chromium", "claude"} {
 				if e := check.Tools[name]; e.Status != "unknown" || e.Reason != test.reason || e.Latest != "" {
@@ -606,70 +666,106 @@ claude-desktop:
         500 https://apt.example.org/claude-desktop stable/main amd64 Packages
 `
 
-func TestGuestUpstreamProbeReadsTheAPTIndexWithoutChangingIt(t *testing.T) {
+// The same packages, each with a record per architecture as a multiarch
+// environment lists them.
+const aptPolicyMultiarch = `chromium:amd64:
+  Installed: 156.0.8078.79-1~deb13u1
+  Candidate: 156.0.8078.129-1~deb13u1
+  Version table:
+     156.0.8078.129-1~deb13u1 500
+        500 mirror+file:/etc/apt/mirrors/debian-security.list trixie-security/main amd64 Packages
+ *** 156.0.8078.79-1~deb13u1 100
+        100 /var/lib/dpkg/status
+chromium:arm64:
+  Installed: (none)
+  Candidate: 156.0.8078.129-1~deb13u1
+  Version table:
+     156.0.8078.129-1~deb13u1 500
+        500 mirror+file:/etc/apt/mirrors/debian-security.list trixie-security/main arm64 Packages
+claude-desktop:amd64:
+  Installed: 18.35363.2
+  Candidate: 18.35363.2
+  Version table:
+ *** 18.35363.2 500
+        500 https://apt.example.org/claude-desktop stable/main amd64 Packages
+        100 /var/lib/dpkg/status
+claude-desktop:arm64:
+  Installed: (none)
+  Candidate: (none)
+  Version table:
+`
+
+// reverseParagraphs lists the packages of an apt-cache policy answer in the
+// opposite order.
+func reverseParagraphs(policy string) string {
+	var paragraphs []string
+	for _, line := range strings.SplitAfter(policy, "\n") {
+		if line != "" && line[0] != ' ' || len(paragraphs) == 0 {
+			paragraphs = append(paragraphs, "")
+		}
+		paragraphs[len(paragraphs)-1] += line
+	}
+	for i, j := 0, len(paragraphs)-1; i < j; i, j = i+1, j-1 {
+		paragraphs[i], paragraphs[j] = paragraphs[j], paragraphs[i]
+	}
+	return strings.Join(paragraphs, "")
+}
+
+func TestGuestAPTProbeReadsTheIndexWithoutChangingIt(t *testing.T) {
 	python := testPython3(t)
-	for _, word := range []string{"sudo", "apt-get", "'install'", "'upgrade'", "/etc/workbench"} {
-		if strings.Contains(guestUpstreamScript, word) {
-			t.Fatalf("read-only probe mentions %q", word)
+	for _, script := range []string{guestAPTProbe, guestRegistryScript, guestRegistryStop(strings.Repeat("a", 32))} {
+		for _, word := range []string{"sudo", "apt-get", "'install'", "'upgrade'", "/etc/workbench"} {
+			if strings.Contains(script, word) {
+				t.Fatalf("read-only probe mentions %q", word)
+			}
 		}
 	}
-	if !strings.HasPrefix(guestUpstreamProbe(true), "CAGE_QUERY_REGISTRY=1 ") || !strings.HasPrefix(guestUpstreamProbe(false), "CAGE_QUERY_REGISTRY=0 ") {
-		t.Fatal("registry flag missing")
+	if strings.Contains(guestAPTProbe, "npm") {
+		t.Fatal("the index probe starts npm")
 	}
-	_, script, _ := strings.Cut(guestUpstreamScript, "\n")
-	script = strings.TrimSuffix(script, "\nCAGE_UPSTREAM")
-	// Every command the probe starts is recorded; anything but the three
-	// read-only queries fails the run.
+	_, script, _ := strings.Cut(guestAPTProbe, "\n")
+	script = strings.TrimSuffix(script, "\nCAGE_APT")
+	// Every command the probe starts is recorded; anything but the read-only
+	// queries fails the run.
 	const harness = `
 import atexit,json,os,shutil,subprocess,sys
 real_run=subprocess.run
 calls=[]
 def fake_run(args, **kwargs):
-    call={'args':list(args)}
-    calls.append(call)
+    calls.append(list(args))
+    if args==['dpkg','--print-architecture']:
+        return subprocess.CompletedProcess(args,0,os.environ['TEST_ARCH']+'\n','')
     if args[:2]==['apt-cache','policy']:
         return subprocess.CompletedProcess(args,0,os.environ['TEST_APT_POLICY'],'')
     if args[:2]==['dpkg','--compare-versions']:
+        forced=os.environ.get('TEST_DPKG')
+        if forced=='timeout':
+            raise subprocess.TimeoutExpired(args,4)
+        if forced:
+            return subprocess.CompletedProcess(args,int(forced),'','')
         if shutil.which('dpkg'):
             return real_run(args, **kwargs)
         return subprocess.CompletedProcess(args,0 if args[2]!=args[4] else 1,'','')
-    if args[:2]==['npm','view']:
-        call['cache']=next(a[len('--cache='):] for a in args if a.startswith('--cache='))
-        call['cache_existed']=os.path.isdir(call['cache'])
-        return subprocess.CompletedProcess(args,0,'"2.1.9"\n','')
     raise AssertionError('unexpected command: %r' % (args,))
 subprocess.run=fake_run
-def report():
-    for call in calls:
-        if 'cache' in call: call['cache_removed']=not os.path.exists(call['cache'])
-    sys.stderr.write(json.dumps(calls))
-atexit.register(report)
+atexit.register(lambda: sys.stderr.write(json.dumps(calls)))
 `
-	type call struct {
-		Args         []string `json:"args"`
-		CacheExisted bool     `json:"cache_existed"`
-		CacheRemoved bool     `json:"cache_removed"`
-	}
-	probe := func(t *testing.T, policy string, registry bool) (environmentCheck, []call) {
+	probe := func(t *testing.T, policy, arch, dpkg string) (environmentCheck, [][]string) {
 		t.Helper()
 		cmd := exec.Command(python, "-c", harness+script)
-		flag := "0"
-		if registry {
-			flag = "1"
-		}
-		cmd.Env = append(os.Environ(), "TEST_APT_POLICY="+policy, "CAGE_QUERY_REGISTRY="+flag)
+		cmd.Env = append(os.Environ(), "TEST_APT_POLICY="+policy, "TEST_ARCH="+arch, "TEST_DPKG="+dpkg)
 		var stderr strings.Builder
 		cmd.Stderr = &stderr
 		out, err := cmd.Output()
 		if err != nil {
 			t.Fatalf("probe: %v\n%s", err, stderr.String())
 		}
-		var calls []call
+		var calls [][]string
 		if err := json.Unmarshal([]byte(stderr.String()), &calls); err != nil {
 			t.Fatalf("calls: %v\n%s", err, stderr.String())
 		}
 		// The real output goes through the same decoding as a guest answer.
-		snapshot, err := probeUpstream(context.Background(), &scriptGuest{reply: out}, registry)
+		snapshot, err := probeAPT(context.Background(), &scriptGuest{reply: out})
 		if err != nil {
 			t.Fatalf("%v: %s", err, out)
 		}
@@ -677,61 +773,38 @@ atexit.register(report)
 		applyUpstream(&check, snapshot, nil, "")
 		return check, calls
 	}
-	heads := func(calls []call) []string {
+	heads := func(calls [][]string) string {
 		var result []string
 		for _, c := range calls {
-			result = append(result, strings.Join(c.Args[:min(2, len(c.Args))], " "))
+			result = append(result, strings.Join(c[:min(2, len(c))], " "))
 		}
-		return result
+		return strings.Join(result, ",")
 	}
 
-	t.Run("network open", func(t *testing.T) {
-		check, calls := probe(t, aptPolicyNewerChromium, true)
-		if got := strings.Join(heads(calls), ","); got != "apt-cache policy,dpkg --compare-versions,npm view" {
+	t.Run("newer candidate", func(t *testing.T) {
+		check, calls := probe(t, aptPolicyNewerChromium, "amd64", "")
+		if got := heads(calls); got != "dpkg --print-architecture,apt-cache policy,dpkg --compare-versions" {
 			t.Fatalf("commands: %s", got)
 		}
-		if got := strings.Join(calls[0].Args, " "); got != "apt-cache policy chromium claude-desktop" {
+		if got := strings.Join(calls[1], " "); got != "apt-cache policy chromium claude-desktop" {
 			t.Fatal(got)
 		}
-		if got := strings.Join(calls[1].Args, " "); got != "dpkg --compare-versions 156.0.8078.129-1~deb13u1 gt 156.0.8078.79-1~deb13u1" {
+		if got := strings.Join(calls[2], " "); got != "dpkg --compare-versions 156.0.8078.129-1~deb13u1 gt 156.0.8078.79-1~deb13u1" {
 			t.Fatal(got)
-		}
-		npm := strings.Join(calls[2].Args, " ")
-		for _, option := range []string{"--registry=https://registry.npmjs.org", "--logs-max=0", "--update-notifier=false", "--fetch-retries=0", "@anthropic-ai/claude-code@latest"} {
-			if !strings.Contains(npm, option) {
-				t.Fatalf("npm without %s: %s", option, npm)
-			}
-		}
-		if !calls[2].CacheExisted || !calls[2].CacheRemoved {
-			t.Fatalf("npm cache was not a removed temporary directory: %+v", calls[2])
 		}
 		if e := check.Tools["chromium"]; e.Status != "update_available" || e.Latest != "156.0.8078.129-1~deb13u1" || e.Reason != "" {
 			t.Fatalf("chromium: %+v", e)
 		}
-		if e := check.Tools["claude"]; e.Status != "update_available" || e.Latest != "2.1.9" {
-			t.Fatalf("claude: %+v", e)
-		}
 		if check.ClaudeDesktopStatus != "current" || check.ClaudeDesktop.Latest != "18.35363.2" || check.ClaudeDesktop.Reason != "" {
 			t.Fatalf("desktop: %+v %+v", check.ClaudeDesktopStatus, check.ClaudeDesktop)
 		}
-		if check.ToolsStatus != "update_available" || check.UpdatableCount != 3 || check.ToolsReason != "" {
-			t.Fatalf("summary: %q %d %q", check.ToolsStatus, check.UpdatableCount, check.ToolsReason)
-		}
-	})
-	t.Run("network closed", func(t *testing.T) {
-		check, calls := probe(t, aptPolicyNewerChromium, false)
-		if got := strings.Join(heads(calls), ","); got != "apt-cache policy,dpkg --compare-versions" {
-			t.Fatalf("commands: %s", got)
-		}
+		// npm was not asked here: Claude Code waits for the registry lookup.
 		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryClosed {
 			t.Fatalf("claude: %+v", e)
 		}
-		if e := check.Tools["chromium"]; e.Status != "update_available" {
-			t.Fatalf("chromium: %+v", e)
-		}
 	})
 	t.Run("status only", func(t *testing.T) {
-		check, _ := probe(t, aptPolicyStatusOnly, false)
+		check, _ := probe(t, aptPolicyStatusOnly, "amd64", "")
 		if e := check.Tools["chromium"]; e.Status != "unknown" || e.Reason != reasonIndexMissing {
 			t.Fatalf("chromium: %+v", e)
 		}
@@ -740,9 +813,9 @@ atexit.register(report)
 		}
 	})
 	t.Run("desktop not installed", func(t *testing.T) {
-		check, calls := probe(t, aptPolicyDesktopAbsent, false)
-		if len(calls) != 1 {
-			t.Fatalf("commands: %v", heads(calls))
+		check, calls := probe(t, aptPolicyDesktopAbsent, "amd64", "")
+		if got := heads(calls); got != "dpkg --print-architecture,apt-cache policy" {
+			t.Fatalf("commands: %s", got)
 		}
 		if e := check.Tools["chromium"]; e.Status != "current" || e.Latest != "156.0.8078.129-1~deb13u1" {
 			t.Fatalf("chromium: %+v", e)
@@ -751,6 +824,565 @@ atexit.register(report)
 			t.Fatalf("desktop: %q", check.ClaudeDesktopStatus)
 		}
 	})
+	// dpkg answers 0 (newer) or 1 (not newer); anything else, including a
+	// timeout, says nothing about the order.
+	for _, dpkg := range []string{"2", "255", "timeout"} {
+		t.Run("dpkg "+dpkg, func(t *testing.T) {
+			check, _ := probe(t, aptPolicyNewerChromium, "amd64", dpkg)
+			if e := check.Tools["chromium"]; e.Status != "unknown" || e.Latest != "" || e.Reason != reasonGuestUnreadable {
+				t.Fatalf("chromium: %+v", e)
+			}
+			if check.ToolsStatus == "current" {
+				t.Fatal("a failed comparison counted as current")
+			}
+		})
+	}
+	t.Run("dpkg not newer", func(t *testing.T) {
+		check, _ := probe(t, aptPolicyNewerChromium, "amd64", "1")
+		if e := check.Tools["chromium"]; e.Status != "current" {
+			t.Fatalf("chromium: %+v", e)
+		}
+	})
+	for _, order := range []string{"listed", "reversed"} {
+		policy := aptPolicyMultiarch
+		if order == "reversed" {
+			policy = reverseParagraphs(policy)
+		}
+		t.Run("multiarch "+order, func(t *testing.T) {
+			check, _ := probe(t, policy, "amd64", "")
+			if e := check.Tools["chromium"]; e.Status != "update_available" || e.Latest != "156.0.8078.129-1~deb13u1" {
+				t.Fatalf("chromium: %+v", e)
+			}
+			if check.ClaudeDesktopStatus != "current" || check.ClaudeDesktop.Latest != "18.35363.2" {
+				t.Fatalf("desktop: %q %+v", check.ClaudeDesktopStatus, check.ClaudeDesktop)
+			}
+			// The other architecture's records answer for an arm64 environment.
+			check, _ = probe(t, policy, "arm64", "")
+			if e := check.Tools["chromium"]; e.Status != "unknown" || e.Reason != reasonInstalledUnknown {
+				t.Fatalf("arm64 chromium: %+v", e)
+			}
+			if check.ClaudeDesktopStatus != "not_installed" {
+				t.Fatalf("arm64 desktop: %q", check.ClaudeDesktopStatus)
+			}
+		})
+	}
+	if got := reverseParagraphs(aptPolicyMultiarch); !strings.HasPrefix(got, "claude-desktop:arm64:") || len(got) != len(aptPolicyMultiarch) {
+		t.Fatalf("reversed: %.40q", got)
+	}
+}
+
+// registryFixture runs the registry lookup as the environment's Bash would,
+// with an npm that records itself and then answers or hangs.
+type registryFixture struct {
+	t     *testing.T
+	home  string
+	tmp   string
+	state string
+	nonce string
+}
+
+func newRegistryFixture(t *testing.T) *registryFixture {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("the registry lookup runs in the Linux environment")
+	}
+	python := testPython3(t)
+	root := t.TempDir()
+	f := &registryFixture{t: t, home: filepath.Join(root, "home"), tmp: filepath.Join(root, "tmp"), state: filepath.Join(root, "state"), nonce: randomToken()[:32]}
+	bin := filepath.Join(f.home, ".local", "bin")
+	for _, dir := range []string{bin, f.tmp, f.state} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A hanging npm keeps its arguments, cache name included, in its command line.
+	npm := `#!/bin/sh
+printf '%s\n' "$@" > "$TEST_STATE/args.tmp" && mv "$TEST_STATE/args.tmp" "$TEST_STATE/args"
+for a; do case "$a" in --cache=*) [ -d "${a#--cache=}" ] && : > "$TEST_STATE/cache-existed";; esac; done
+case "$TEST_NPM" in
+ok) echo '"2.1.9"' ;;
+hang) printf '%s\n' "$$" > "$TEST_STATE/pid"; exec "` + python + `" -c 'import time; time.sleep(60)' "$@" ;;
+esac
+`
+	if err := os.WriteFile(filepath.Join(bin, "npm"), []byte(npm), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// python3 is what the environment calls.
+	if err := os.Symlink(python, filepath.Join(bin, "python3")); err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
+func (f *registryFixture) command(script, npm string) *exec.Cmd {
+	cmd := exec.Command("/bin/bash", "--noprofile", "--norc", "-c", script)
+	cmd.Env = append(os.Environ(), "HOME="+f.home, "TMPDIR="+f.tmp, "TEST_STATE="+f.state, "TEST_NPM="+npm,
+		"PATH="+filepath.Join(f.home, ".local", "bin")+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return cmd
+}
+
+func (f *registryFixture) answer(out []byte) registryAnswer {
+	f.t.Helper()
+	var answer registryAnswer
+	if err := json.Unmarshal(out, &answer); err != nil {
+		f.t.Fatalf("%v: %q", err, out)
+	}
+	return answer
+}
+
+// npmPID waits for a hanging npm to start.
+func (f *registryFixture) npmPID() int {
+	f.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if data, err := os.ReadFile(filepath.Join(f.state, "pid")); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				return pid
+			}
+		}
+	}
+	f.t.Fatal("npm did not start")
+	return 0
+}
+
+// requireEnded checks that npm is gone and no cache is left.
+func (f *registryFixture) requireEnded(pid int) {
+	f.t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+		alive := pid != 0 && processAliveForTest(pid)
+		caches, _ := filepath.Glob(filepath.Join(f.tmp, "cage-registry-"+f.nonce+"-*"))
+		if !alive && len(caches) == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			f.t.Fatalf("npm alive=%v, caches left=%v", alive, caches)
+		}
+	}
+}
+
+func processAliveForTest(pid int) bool {
+	data, err := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "stat"))
+	if err != nil {
+		// Without /proc, signal 0 asks whether the process exists.
+		p, err := os.FindProcess(pid)
+		return err == nil && p.Signal(syscall.Signal(0)) == nil
+	}
+	// A killed process not yet reaped is a zombie: it no longer runs.
+	_, rest, _ := strings.Cut(string(data), ") ")
+	return !strings.HasPrefix(rest, "Z")
+}
+
+func TestGuestRegistryLookup(t *testing.T) {
+	t.Run("answers and removes its cache", func(t *testing.T) {
+		f := newRegistryFixture(t)
+		stale := filepath.Join(f.tmp, "cage-registry-"+strings.Repeat("0", 32)+"-old")
+		fresh := filepath.Join(f.tmp, "cage-registry-"+strings.Repeat("1", 32)+"-running")
+		for _, dir := range []string{stale, fresh} {
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+		}
+		old := time.Now().Add(-time.Hour)
+		if err := os.Chtimes(stale, old, old); err != nil {
+			t.Fatal(err)
+		}
+		out, err := f.command(guestRegistryProbe(f.nonce, 9*time.Second), "ok").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if answer := f.answer(out); !answer.Queried || answer.Latest != "2.1.9" {
+			t.Fatalf("%+v", answer)
+		}
+		args, err := os.ReadFile(filepath.Join(f.state, "args"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, option := range []string{"view", "--registry=https://registry.npmjs.org", "--logs-max=0", "--update-notifier=false", "--fetch-retries=0", "--fetch-timeout=8000", "@anthropic-ai/claude-code@latest", "--cache=" + filepath.Join(f.tmp, "cage-registry-"+f.nonce+"-")} {
+			if !strings.Contains(string(args), option) {
+				t.Fatalf("npm without %s: %s", option, args)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(f.state, "cache-existed")); err != nil {
+			t.Fatal("npm had no temporary cache")
+		}
+		f.requireEnded(0)
+		if _, err := os.Stat(stale); !os.IsNotExist(err) {
+			t.Fatal("a cache a killed lookup left was kept")
+		}
+		if _, err := os.Stat(fresh); err != nil {
+			t.Fatal("a running lookup's cache was removed")
+		}
+	})
+	t.Run("ends npm at its deadline", func(t *testing.T) {
+		f := newRegistryFixture(t)
+		started := time.Now()
+		out, err := f.command(guestRegistryProbe(f.nonce, 2*time.Second), "hang").Output()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if answer := f.answer(out); !answer.Queried || answer.Latest != "" {
+			t.Fatalf("%+v", answer)
+		}
+		if elapsed := time.Since(started); elapsed > 10*time.Second {
+			t.Fatalf("lookup outlived its deadline: %v", elapsed)
+		}
+		f.requireEnded(f.npmPID())
+	})
+	t.Run("ends npm when its connection closes", func(t *testing.T) {
+		f := newRegistryFixture(t)
+		cmd := f.command(guestRegistryProbe(f.nonce, 30*time.Second), "hang")
+		stdout, err := cmd.StdoutPipe()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := f.npmPID()
+		// The host side of the connection goes away, as when ssh is killed.
+		if err := stdout.Close(); err != nil {
+			t.Fatal(err)
+		}
+		f.requireEnded(pid)
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			_ = cmd.Process.Kill()
+			t.Fatal("lookup kept running without its connection")
+		}
+	})
+	t.Run("guestRegistryStop ends npm", func(t *testing.T) {
+		if runtime.GOOS != "linux" {
+			t.Skip("guestRegistryStop reads the Linux process table")
+		}
+		f := newRegistryFixture(t)
+		cmd := f.command(guestRegistryProbe(f.nonce, 30*time.Second), "hang")
+		var out strings.Builder
+		cmd.Stdout = &out
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		pid := f.npmPID()
+		// Another lookup's npm is left alone.
+		other := newRegistryFixture(t)
+		otherCmd := other.command(guestRegistryProbe(other.nonce, 30*time.Second), "hang")
+		if err := otherCmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		otherPID := other.npmPID()
+		defer func() {
+			if p, err := os.FindProcess(otherPID); err == nil {
+				_ = p.Kill()
+			}
+			_ = otherCmd.Wait()
+		}()
+		if err := f.command(guestRegistryStop(f.nonce), "").Run(); err != nil {
+			t.Fatalf("stop: %v", err)
+		}
+		f.requireEnded(pid)
+		if err := cmd.Wait(); err != nil {
+			t.Fatal(err)
+		}
+		if answer := f.answer([]byte(out.String())); !answer.Queried || answer.Latest != "" {
+			t.Fatalf("%+v", answer)
+		}
+		if !processAliveForTest(otherPID) {
+			t.Fatal("stopped another lookup's npm")
+		}
+	})
+	t.Run("refuses an invalid lookup", func(t *testing.T) {
+		f := newRegistryFixture(t)
+		for _, script := range []string{guestRegistryProbe("not-a-nonce", 9*time.Second), guestRegistryProbe(f.nonce, time.Second)} {
+			out, err := f.command(script, "ok").Output()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if answer := f.answer(out); !answer.Queried || answer.Latest != "" {
+				t.Fatalf("%+v", answer)
+			}
+			if _, err := os.Stat(filepath.Join(f.state, "args")); !os.IsNotExist(err) {
+				t.Fatal("npm ran")
+			}
+		}
+	})
+}
+
+// upstreamGuest answers the index probe and the registry lookup as a running
+// environment would, and records what ran in order.
+type upstreamGuest struct {
+	Guest
+	mu       sync.Mutex
+	events   []string
+	scripts  []string
+	apt      func() ([]byte, error)
+	registry func(ctx context.Context) ([]byte, error)
+	stop     func()
+}
+
+func (g *upstreamGuest) record(event, script string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.events, g.scripts = append(g.events, event), append(g.scripts, script)
+}
+
+func (g *upstreamGuest) Run(ctx context.Context, script string) ([]byte, error) {
+	switch {
+	case script == guestAPTProbe:
+		g.record("apt", script)
+		return g.apt()
+	case strings.Contains(script, "<<'CAGE_REGISTRY_STOP'"):
+		g.record("stop", script)
+		if g.stop != nil {
+			g.stop()
+		}
+		return nil, nil
+	case strings.Contains(script, "<<'CAGE_REGISTRY'"):
+		g.record("registry", script)
+		return g.registry(ctx)
+	}
+	g.record("unexpected", script)
+	return nil, errors.New("unexpected script")
+}
+
+func (g *upstreamGuest) history() string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return strings.Join(g.events, ",")
+}
+
+const upstreamAPTAnswer = `{"apt_read":true,"apt":{"chromium":{"installed":"156.0.8078.79-1~deb13u1","candidate":"156.0.8078.129-1~deb13u1","remote":true,"order":"newer"}}}`
+
+func TestRegistryLookupNeverOutlivesTheGrant(t *testing.T) {
+	aptAnswer := func() ([]byte, error) { return []byte(upstreamAPTAnswer), nil }
+	keptIndex := func(t *testing.T, check environmentCheck) {
+		t.Helper()
+		if e := check.Tools["chromium"]; e.Status != "update_available" || e.Latest != "156.0.8078.129-1~deb13u1" {
+			t.Fatalf("index answer lost: %+v", e)
+		}
+		if check.ClaudeDesktopStatus != "not_installed" || check.ToolsReason != "" {
+			t.Fatalf("%q %q", check.ClaudeDesktopStatus, check.ToolsReason)
+		}
+	}
+	t.Run("open network", func(t *testing.T) {
+		s, gate := grantedToolUpdateServer(t)
+		guest := &upstreamGuest{apt: aptAnswer, registry: func(context.Context) ([]byte, error) {
+			return []byte("\n\n\n{\"queried\":true,\"latest\":\"2.1.9\"}\n"), nil
+		}}
+		check := upstreamTestCheck()
+		s.checkUpstream(context.Background(), guest, &check)
+		if got := guest.history(); got != "apt,registry" {
+			t.Fatal(got)
+		}
+		seconds, _, _ := strings.Cut(strings.TrimPrefix(guest.scripts[1], "CAGE_REGISTRY_SECONDS="), " ")
+		n, err := strconv.Atoi(seconds)
+		lease := time.Until(gate.Status().Until)
+		if err != nil || n < 1 || n > int(registryQueryLimit/time.Second) || time.Duration(n)*time.Second > lease-registryLeaseMargin {
+			t.Fatalf("lookup seconds %q with %v left on the grant", seconds, lease)
+		}
+		if e := check.Tools["claude"]; e.Status != "update_available" || e.Latest != "2.1.9" {
+			t.Fatalf("claude: %+v", e)
+		}
+		keptIndex(t, check)
+		if len(s.registryQueries) != 0 {
+			t.Fatal("finished lookup still registered")
+		}
+	})
+	t.Run("never open", func(t *testing.T) {
+		s := testServer(t)
+		guest := &upstreamGuest{apt: aptAnswer}
+		check := upstreamTestCheck()
+		s.checkUpstream(context.Background(), guest, &check)
+		if got := guest.history(); got != "apt" {
+			t.Fatal(got)
+		}
+		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryClosed {
+			t.Fatalf("claude: %+v", e)
+		}
+		keptIndex(t, check)
+	})
+	t.Run("closed while the index is read", func(t *testing.T) {
+		s, gate := grantedToolUpdateServer(t)
+		guest := &upstreamGuest{apt: func() ([]byte, error) {
+			if err := s.pauseNetworkNow("test pause"); err != nil {
+				t.Error(err)
+			}
+			return []byte(upstreamAPTAnswer), nil
+		}}
+		check := upstreamTestCheck()
+		s.checkUpstream(context.Background(), guest, &check)
+		if got := guest.history(); got != "apt" {
+			t.Fatalf("npm asked after the gate closed: %s", got)
+		}
+		if gate.Status().Mode != cage.GateClosed {
+			t.Fatal("pause did not close the gate")
+		}
+		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryClosed {
+			t.Fatalf("claude: %+v", e)
+		}
+		keptIndex(t, check)
+	})
+	t.Run("closed during the lookup", func(t *testing.T) {
+		s, gate := grantedToolUpdateServer(t)
+		started := make(chan struct{})
+		var modeAtStop string
+		guest := &upstreamGuest{apt: aptAnswer,
+			registry: func(ctx context.Context) ([]byte, error) {
+				close(started)
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			stop: func() { modeAtStop = gate.Status().Mode },
+		}
+		check := upstreamTestCheck()
+		done := make(chan struct{})
+		go func() { defer close(done); s.checkUpstream(context.Background(), guest, &check) }()
+		<-started
+		if err := s.pauseNetworkNow("test pause"); err != nil {
+			t.Fatal(err)
+		}
+		if got := guest.history(); got != "apt,registry,stop" {
+			t.Fatalf("lookup not stopped before the gate closed: %s", got)
+		}
+		if modeAtStop != cage.GateOpen || gate.Status().Mode != cage.GateClosed {
+			t.Fatalf("gate %v when npm was stopped, %v after the pause", modeAtStop, gate.Status().Mode)
+		}
+		<-done
+		if !strings.Contains(guest.scripts[2], "CAGE_REGISTRY_NONCE="+registryNonceOf(t, guest.scripts[1])+" ") {
+			t.Fatal("stopped another lookup")
+		}
+		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryFailed {
+			t.Fatalf("claude: %+v", e)
+		}
+		keptIndex(t, check)
+	})
+	t.Run("request ends during the lookup", func(t *testing.T) {
+		s, gate := grantedToolUpdateServer(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		guest := &upstreamGuest{apt: aptAnswer, registry: func(ctx context.Context) ([]byte, error) {
+			cancel()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}}
+		check := upstreamTestCheck()
+		s.checkUpstream(ctx, guest, &check)
+		if got := guest.history(); got != "apt,registry,stop" {
+			t.Fatalf("lookup not stopped in the environment: %s", got)
+		}
+		if gate.Status().Mode != cage.GateOpen {
+			t.Fatal("a disconnected request changed the gate")
+		}
+		if e := check.Tools["claude"]; e.Status != "unknown" || e.Reason != reasonRegistryFailed {
+			t.Fatalf("claude: %+v", e)
+		}
+		keptIndex(t, check)
+	})
+}
+
+func registryNonceOf(t *testing.T, script string) string {
+	t.Helper()
+	_, rest, ok := strings.Cut(script, "CAGE_REGISTRY_NONCE=")
+	nonce, _, _ := strings.Cut(rest, " ")
+	if !ok || !registryNonce.MatchString(nonce) {
+		t.Fatalf("no nonce: %.80q", script)
+	}
+	return nonce
+}
+
+// environmentCheckFixtures are the states the Environment page tells apart,
+// built by applyUpstream as the check handler builds them.
+func environmentCheckFixtures() map[string]environmentCheck {
+	build := version.Build{Version: "0.2.5", Commit: strings.Repeat("a", 40)}
+	// Fixed managed versions keep the fixture independent of tool bumps.
+	required := map[string]string{"chromium": "Debian security repository", "code_server": "4.145.0", "mise": "2026.10.25", "gh": "2.103.3", "claude": "官方最新版（下载时解析）"}
+	running := func(tools map[string]string, snapshot upstreamSnapshot) environmentCheck {
+		check := upstreamTestCheck()
+		for name, current := range tools {
+			e := check.Tools[name]
+			e.Current, e.Required = current, required[name]
+			e.Status, e.Latest, e.Reason = managedToolStatus(name, current, e.Required)
+			check.Tools[name] = e
+		}
+		check.Build, check.ToolsUpdateAllowed, check.CheckedAt = build, true, "2026-12-01T00:00:00Z"
+		check.Controller = ControllerIdentity{Version: "0.2.5"}
+		check.Components = componentVersions{Status: "current", Required: cage.GuestManifest{}}
+		applyUpstream(&check, snapshot, nil, "")
+		return check
+	}
+	current := map[string]string{
+		"chromium":    "Chromium 156.0.8078.129 built on Debian",
+		"code_server": "4.145.0 abc with Code 1.145.0",
+		"mise":        "2026.10.25 linux-x64",
+		"gh":          "gh version 2.103.3 (2026-12-01)",
+		"claude":      "2.1.9 (Claude Code)",
+	}
+	desktop := func(installed, candidate, order string) aptCandidate {
+		return aptCandidate{Installed: installed, Candidate: candidate, Remote: true, Order: order}
+	}
+	allCurrent := running(current, upstreamSnapshot{APTRead: true, Claude: registryAnswer{Queried: true, Latest: "2.1.9"}, APT: map[string]aptCandidate{
+		"chromium":       desktop("156.0.8078.129-1~deb13u1", "156.0.8078.129-1~deb13u1", "not_newer"),
+		"claude-desktop": desktop("18.35363.2", "18.35363.2", "not_newer"),
+	}})
+	allCurrent.App = appupdate.AboutCheck{Build: build, CheckedAt: allCurrent.CheckedAt,
+		Source:  appupdate.CheckItem{Status: "current", Commit: build.Commit},
+		Release: appupdate.CheckItem{Status: "current", Version: "0.2.5", Commit: build.Commit}}
+	outdated := map[string]string{}
+	for name, output := range current {
+		outdated[name] = output
+	}
+	outdated["chromium"], outdated["mise"], outdated["claude"] = "Chromium 156.0.8078.79 built on Debian", "2026.1.1 linux-x64", "2.0.50 (Claude Code)"
+	updates := running(outdated, upstreamSnapshot{APTRead: true, Claude: registryAnswer{Queried: true, Latest: "2.1.9"}, APT: map[string]aptCandidate{
+		"chromium":       desktop("156.0.8078.79-1~deb13u1", "156.0.8078.129-1~deb13u1", "newer"),
+		"claude-desktop": desktop("18.35363.2", "18.36000.1", "newer"),
+	}})
+	updates.App = appupdate.AboutCheck{Build: build, CheckedAt: updates.CheckedAt,
+		Source:  appupdate.CheckItem{Status: "available", Commit: strings.Repeat("c", 40), AheadBy: 4},
+		Release: appupdate.CheckItem{Status: "rebuild_available", Version: "0.2.5", Commit: strings.Repeat("b", 40), ReleaseName: "Cage 0.2.5", AheadBy: 2}}
+	// A Claude Desktop row in the table whose comparison failed reads unknown.
+	unconfirmed := running(current, upstreamSnapshot{APTRead: true, APT: map[string]aptCandidate{
+		"chromium":       desktop("156.0.8078.79-1~deb13u1", "156.0.8078.129-1~deb13u1", "failed"),
+		"claude-desktop": desktop("18.35363.2", "18.36000.1", "failed"),
+	}})
+	unconfirmed.App = appupdate.AboutCheck{Build: build, CheckedAt: unconfirmed.CheckedAt,
+		Source:  appupdate.CheckItem{Status: "failed", Error: "更新源暂时限制了请求，请稍后重试", RetryAt: "2026-12-01T00:10:00Z"},
+		Release: appupdate.CheckItem{Status: "failed", Error: "更新源暂时限制了请求，请稍后重试", RetryAt: "2026-12-01T00:15:00Z"}}
+	stopped := upstreamTestCheck()
+	stopped.VMRunning, stopped.ComponentsStatus, stopped.Build, stopped.CheckedAt = false, "stopped", build, "2026-12-01T00:00:00Z"
+	stopped.Components = componentVersions{Status: "stopped", Required: cage.GuestManifest{}}
+	stopped.Controller = ControllerIdentity{Version: "0.2.5"}
+	for name, e := range stopped.Tools {
+		e.Current, e.Required, e.Status, e.Latest, e.Reason = "", required[name], "unchecked", "", ""
+		stopped.Tools[name] = e
+	}
+	applyUpstream(&stopped, upstreamSnapshot{}, nil, reasonEnvironmentStopped)
+	stopped.App = appupdate.AboutCheck{Build: build, CheckedAt: stopped.CheckedAt,
+		Source:  appupdate.CheckItem{Status: "current", Commit: build.Commit},
+		Release: appupdate.CheckItem{Status: "current", Version: "0.2.5", Commit: build.Commit}}
+	return map[string]environmentCheck{"all_current": allCurrent, "updates": updates, "unconfirmed": unconfirmed, "stopped": stopped}
+}
+
+// TestEnvironmentCheckFixtureMatchesTheUI keeps ui/src/testdata in step with
+// what the handler serializes; the UI tests drive their text and buttons from
+// it. CAGE_UPDATE_FIXTURES=1 rewrites it.
+func TestEnvironmentCheckFixtureMatchesTheUI(t *testing.T) {
+	data, err := json.MarshalIndent(environmentCheckFixtures(), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, '\n')
+	path := filepath.Join("..", "..", "ui", "src", "testdata", "environment-check.json")
+	if os.Getenv("CAGE_UPDATE_FIXTURES") == "1" {
+		if err := os.WriteFile(path, data, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.ReplaceAll(string(want), "\r\n", "\n") != string(data) {
+		t.Fatalf("%s is out of date; rerun with CAGE_UPDATE_FIXTURES=1:\n%s", path, data)
+	}
 }
 
 func TestEnvironmentCheckReasonsAreTranslatable(t *testing.T) {

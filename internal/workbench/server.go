@@ -164,6 +164,7 @@ type Server struct {
 	proxyInterfaceError     string
 	proxyBindingCheck       proxyBindingCheck
 	checkCancel             context.CancelFunc
+	registryQueries         map[*registryQuery]struct{} // Guarded by mu; see beginRegistryQuery.
 	lifeContext             context.Context
 	lifeCancel              context.CancelFunc
 	monitors                sync.WaitGroup

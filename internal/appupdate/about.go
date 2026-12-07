@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -52,7 +54,7 @@ func checkAbout(ctx context.Context, client *http.Client, b version.Build) About
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() { defer wg.Done(); result.Source = checkSource(ctx, client, b.Commit) }()
-	go func() { defer wg.Done(); result.Release = checkPublishedRelease(ctx, client, b) }()
+	go func() { defer wg.Done(); result.Release = checkPublishedRelease(ctx, client, b, runtime.GOOS) }()
 	wg.Wait()
 	result.CheckedAt = time.Now().UTC().Format(time.RFC3339)
 	return result
@@ -149,7 +151,7 @@ func relationStatus(relation, update string) (string, bool) {
 	return "", false
 }
 
-func checkPublishedRelease(ctx context.Context, client *http.Client, b version.Build) CheckItem {
+func checkPublishedRelease(ctx context.Context, client *http.Client, b version.Build, goos string) CheckItem {
 	var releases []release
 	if err := metadata(ctx, client, releasesURL, &releases); err != nil {
 		return checkFailure(err)
@@ -176,7 +178,7 @@ func checkPublishedRelease(ctx context.Context, client *http.Client, b version.B
 			item.Status = "available"
 		case 0:
 			item.Status = "current"
-			return checkReleaseBuild(ctx, client, item, best, b.Commit)
+			return checkReleaseBuild(ctx, client, item, best.Name, releaseBuildCommit(best, goos), b.Commit)
 		case -1:
 			item.Status = "ahead"
 		}
@@ -184,12 +186,64 @@ func checkPublishedRelease(ctx context.Context, client *http.Client, b version.B
 	return item
 }
 
+// Release notes record which commit built which package.
+// scripts/release-control.mjs writes the commit every platform was built
+// from; scripts/publish-platform-preview.mjs adds Windows and Linux packages
+// built from a later commit to an existing release and records that commit.
+var (
+	releaseRunCommit       = regexp.MustCompile(`<!-- cage-release-run:[^;>]*; commit:([0-9A-Fa-f]{40}) -->`)
+	platformPackagesCommit = regexp.MustCompile(`<!-- cage-platform-packages source=([0-9A-Fa-f]{40}) `)
+)
+
+// releaseBuildCommit is the commit that built this platform's package of a
+// release, or "" when the notes do not say so unambiguously: a release
+// published by hand, or a platform the release flow does not build. The
+// tag and target_commitish say nothing here: an added package can come
+// from another commit than the tag's. A Windows release that offers both
+// the release flow's installer and an added one does not say which one
+// this build came from.
+func releaseBuildCommit(r release, goos string) string {
+	only := func(pattern *regexp.Regexp) (string, bool) {
+		commit := ""
+		for _, m := range pattern.FindAllStringSubmatch(r.Body, -1) {
+			found := strings.ToLower(m[1])
+			if commit != "" && commit != found {
+				return "", true
+			}
+			commit = found
+		}
+		return commit, commit != ""
+	}
+	switch goos {
+	case "windows", "linux":
+		added, ok := only(platformPackagesCommit)
+		if !ok {
+			break
+		}
+		if goos == "windows" {
+			for _, a := range r.Assets {
+				if strings.HasSuffix(a.Name, "-windows-amd64-setup.exe") {
+					if built, _ := only(releaseRunCommit); built != added {
+						return ""
+					}
+				}
+			}
+		}
+		return added
+	case "darwin":
+	default:
+		return ""
+	}
+	built, _ := only(releaseRunCommit)
+	return built
+}
+
 // checkReleaseBuild tells a newer build published under this version from
-// this build. Without two commit IDs, such as a release that targets a branch
-// name or a build without VCS information, the version answer stands. A
-// failed comparison stays failed, never current.
-func checkReleaseBuild(ctx context.Context, client *http.Client, item CheckItem, best release, current string) CheckItem {
-	head := best.TargetCommitish
+// this build. Without two commit IDs, such as a release without a recorded
+// build for this platform or a build without VCS information, the version
+// answer stands. A failed comparison stays failed, never current.
+func checkReleaseBuild(ctx context.Context, client *http.Client, item CheckItem, name, head, current string) CheckItem {
+	current = strings.ToLower(current)
 	if !validCommit(head) || !validCommit(current) {
 		return item
 	}
@@ -212,7 +266,7 @@ func checkReleaseBuild(ctx context.Context, client *http.Client, item CheckItem,
 	}
 	item.Status, item.AheadBy, item.BehindBy = status, comparison.Ahead, comparison.Behind
 	if status == "rebuild_available" {
-		item.ReleaseName = best.Name
+		item.ReleaseName = name
 	}
 	return item
 }

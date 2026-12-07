@@ -822,7 +822,10 @@ button.large {
 .environment-release-notice { margin: 12px 0; padding: 12px 14px; border: 1px solid var(--accent); border-radius: 8px; }
 .environment-release-notice > strong { display: block; color: var(--strong); }
 .environment-release-notice p { margin: 6px 0 0; overflow-wrap: anywhere; }
-.environment-release-notice a { display: inline-flex; align-items: center; gap: 6px; margin-top: 6px; color: var(--accent); }
+/* Release and source links open through the native app; they read as links. */
+.repository-link { display: inline-flex; align-items: center; justify-content: flex-start; gap: 6px; min-height: 0; margin-top: 6px; padding: 0; border: 0; border-radius: 0; background: none; color: var(--accent); text-decoration: underline; white-space: normal; cursor: pointer; }
+.repository-link:hover:not(:disabled) { background: none; border-color: transparent; }
+.repository-link.unavailable { flex-wrap: wrap; color: inherit; text-decoration: none; cursor: default; }
 .environment-update-action { display: inline-flex; align-items: center; gap: 6px; }
 .environment-update-hint { color: var(--muted); font-size: 0.8571rem; }
 .environment-update-hint.attention { color: var(--accent); font-weight: 550; }

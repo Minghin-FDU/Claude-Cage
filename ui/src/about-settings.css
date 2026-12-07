@@ -9,4 +9,3 @@
 .about-result h4 { margin: 0 0 12px; font-size: 1rem; font-weight: 550; }
 .about-result-status { color: var(--strong); }
 .about-result-detail { color: var(--muted); overflow-wrap: anywhere; }
-.about-result a { display: inline-flex; align-items: center; gap: 6px; color: var(--accent); margin-top: 4px; }

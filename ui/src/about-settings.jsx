@@ -1,11 +1,12 @@
 import React, { useEffect, useRef, useState } from "react";
 import { LoaderCircle, RefreshCw } from "lucide-react";
 import { api } from "./api";
+import { getClientContext } from "./client-context.mjs";
 import "./about-settings.css";
 import { activeInterfaceLanguage, useTranslation } from "./interface-language.mjs";
 import { localizeBackendMessage } from "./backend-message.mjs";
 import { ReleaseDetails, RepositoryLink, useCooldown } from "./release-notice";
-import { checkRetryAt, releaseMessage, shortCommit, sourceMessage } from "./version-check-state.mjs";
+import { checkRetryAt, noteRetryAt, releaseMessage, retryDeadline, shortCommit, sourceMessage } from "./version-check-state.mjs";
 
 function CheckResult({ label, item, source, build, onError }) {
   const tr = useTranslation();
@@ -35,7 +36,9 @@ export function AboutSettings() {
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
-  const retryAt = checkRetryAt(result);
+  // Environment's 检查最新 asks the same update source and shares its deadline.
+  const connection = getClientContext().connection_id;
+  const retryAt = Math.max(checkRetryAt(result), retryDeadline(connection));
   const coolingDown = useCooldown(retryAt);
   const request = useRef(null);
   useEffect(() => {
@@ -46,12 +49,13 @@ export function AboutSettings() {
     return () => { controller.abort(); request.current?.abort(); };
   }, []);
   const check = async () => {
-    if (request.current || retryAt > Date.now()) return;
+    if (request.current || retryDeadline(connection) > Date.now()) return;
     const controller = new AbortController();
     request.current = controller;
     setBusy(true); setError(""); setResult(null);
     try {
       const next = await api("/client/about", {}, undefined, {}, { signal: controller.signal });
+      noteRetryAt(connection, checkRetryAt(next));
       setBuild(next.build); setResult(next);
     } catch (error) { if (!controller.signal.aborted) setError(error.message); }
     finally {
@@ -71,7 +75,9 @@ export function AboutSettings() {
         {busy ? <LoaderCircle size={15} className="spin" /> : <RefreshCw size={15} />}
         {busy ? tr("正在检查…") : coolingDown ? tr("等待重试") : tr("检测更新")}
       </button>
-      {result?.checkedAt && <span className="footnote">{tr("检查时间：")}{new Date(result.checkedAt).toLocaleString(activeInterfaceLanguage())}</span>}
+      {result?.checkedAt
+        ? <span className="footnote">{tr("检查时间：")}{new Date(result.checkedAt).toLocaleString(activeInterfaceLanguage())}</span>
+        : coolingDown && <span className="footnote">{tr("可于") + " "}{new Date(retryAt).toLocaleString(activeInterfaceLanguage())}{" " + tr("后重试")}</span>}
     </div>
     <p className="footnote">{tr("优先通过主机网络与系统代理检查主分支提交和最新发行版，包含预发行版；主机连接失败时尝试 Cage 所选代理。检查后可前往发布页下载。")}</p>
     {busy && <p role="status">{tr("正在核对源码提交与发行版…")}</p>}

@@ -4,17 +4,17 @@ import { native, nativeAvailable } from "./api";
 import { useTranslation } from "./interface-language.mjs";
 import { shortCommit } from "./version-check-state.mjs";
 
-// Links only to this repository's fixed pages; the native app opens them.
-const repository = "https://github.com/Lee-xeo/Claude-Cage";
-
+// Links only to this repository's fixed pages, and only through the native
+// app: without its bridge there is nothing to open, so none is offered.
 export function RepositoryLink({ kind, onError, children }) {
-  const url = `${repository}/${kind === "source" ? "commits/main" : "releases"}`;
-  return <a href={url} target="_blank" rel="noopener noreferrer" onClick={async event => {
-    if (!nativeAvailable()) return;
-    event.preventDefault();
+  const tr = useTranslation();
+  if (!nativeAvailable()) {
+    return <span className="repository-link unavailable">{children}<span className="footnote">{tr("请在 Cage 桌面应用中打开此链接")}</span></span>;
+  }
+  return <button type="button" className="repository-link" onClick={async () => {
     try { await native("appReference", { kind }); }
     catch (error) { onError(error.message); }
-  }}>{children}<ExternalLink size={13} aria-hidden="true" /></a>;
+  }}>{children}<ExternalLink size={13} aria-hidden="true" /></button>;
 }
 
 // What About and Environment show for a published release: a newer build of

@@ -3734,5 +3734,6 @@
   "环境的软件源索引中没有可比较的版本，更新环境工具后会刷新索引。": "El índice de repositorios del entorno no tiene ninguna versión para comparar; se actualizará al actualizar las herramientas del entorno.",
   "外网未开启，无法查询 Claude Code 的最新版本。": "El acceso a internet no está abierto; no se puede consultar la última versión de Claude Code.",
   "无法查询 Claude Code 的最新版本，请稍后重试。": "No se pudo consultar la última versión de Claude Code. Vuelva a intentarlo más tarde.",
-  "无法读取已安装的版本。": "No se puede leer la versión instalada."
+  "无法读取已安装的版本。": "No se puede leer la versión instalada.",
+  "请在 Cage 桌面应用中打开此链接": "Abra este enlace en la aplicación de escritorio de Cage"
 }

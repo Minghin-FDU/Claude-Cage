@@ -84,3 +84,57 @@ export function updateButtonStates(versions, tr) {
     },
   };
 }
+
+const UPDATE_BODY = "请先保存浏览器和编辑器中的内容。浏览器、编辑器会短暂重启，编辑器内的终端可能结束；工作台终端、项目文件和登录状态会保留。";
+const TOOLS_REPAIR_BODY = "比对显示环境工具均已是最新。继续将重新检查并修复已安装的工具；请先保存浏览器和编辑器中的内容，浏览器、编辑器会短暂重启。";
+
+// The confirmation an update button asks for: a tools update the comparison
+// found unnecessary is offered as a repair.
+export const updateConfirm = (tools, states) => ({
+  title: tools ? "更新环境工具？" : "更新环境组件？",
+  body: tools && states.tools.repair ? TOOLS_REPAIR_BODY : UPDATE_BODY,
+  confirm: tools ? "更新工具" : "更新组件",
+});
+
+// An update starts only from a reading of the environment as it is now: it
+// is running, no job, reading or check is under way, and the reading itself
+// saw it running. A reply that arrived after the environment stopped never
+// enables a button.
+export function updateActions({ status, versions, loading, checking, starting }) {
+  const idle = Boolean(status?.vm_running) && !status?.job?.running && !loading && !checking && !starting;
+  const fresh = idle && Boolean(versions?.vm_running);
+  return {
+    components: fresh && updateButtonStates(versions, s => s).components.primary,
+    tools: fresh && Boolean(versions.tools_update_allowed),
+    desktop: idle,
+  };
+}
+
+// latestRequest lets only the newest version reading answer: starting one
+// aborts the one before, and a reply that arrives after a newer start, or
+// after cancel, reports itself stale.
+export function latestRequest() {
+  let current = null;
+  return {
+    start() {
+      current?.abort();
+      const controller = new AbortController();
+      current = controller;
+      return {
+        signal: controller.signal,
+        live: () => current === controller && !controller.signal.aborted,
+        finish: () => { if (current === controller) current = null; },
+      };
+    },
+    cancel() { current?.abort(); current = null; },
+  };
+}
+
+// Retry deadlines the update source sent. About and Environment both read
+// them here, so leaving and reopening a settings page cannot skip one. Each
+// connection keeps its own: its controller asks the update source itself.
+const retryDeadlines = new Map();
+export function noteRetryAt(connection, at) {
+  if (at > (retryDeadlines.get(connection) || 0)) retryDeadlines.set(connection, at);
+}
+export const retryDeadline = connection => retryDeadlines.get(connection) || 0;

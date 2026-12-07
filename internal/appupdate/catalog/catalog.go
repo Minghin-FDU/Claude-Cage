@@ -26,12 +26,12 @@ type Asset struct {
 }
 type Release struct {
 	Tag string `json:"tag_name"`
-	// Name and TargetCommitish only inform the About check; Select ignores them.
-	Name            string  `json:"name"`
-	TargetCommitish string  `json:"target_commitish"`
-	Draft           bool    `json:"draft"`
-	Prerelease      bool    `json:"prerelease"`
-	Assets          []Asset `json:"assets"`
+	// Name and Body only inform the About check; Select ignores them.
+	Name       string  `json:"name"`
+	Body       string  `json:"body"`
+	Draft      bool    `json:"draft"`
+	Prerelease bool    `json:"prerelease"`
+	Assets     []Asset `json:"assets"`
 }
 type Candidate struct {
 	Version   string `json:"version"`

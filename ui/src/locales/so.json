@@ -3734,5 +3734,6 @@
   "环境的软件源索引中没有可比较的版本，更新环境工具后会刷新索引。": "Tusmada isha software-ka ee deegaanka kuma jiro nooc la isbarbardhigi karo; tusmada waa la cusboonaysiin doonaa kadib marka qalabka deegaanka la cusboonaysiiyo.",
   "外网未开启，无法查询 Claude Code 的最新版本。": "Internet-ka lama furin, sidaa darteed lama weydiin karo nooca ugu dambeeyay ee Claude Code.",
   "无法查询 Claude Code 的最新版本，请稍后重试。": "Lama weydiin karo nooca ugu dambeeyay ee Claude Code. Fadlan mar dambe isku day.",
-  "无法读取已安装的版本。": "Nooca la rakibay lama akhrin karo."
+  "无法读取已安装的版本。": "Nooca la rakibay lama akhrin karo.",
+  "请在 Cage 桌面应用中打开此链接": "Fadlan xiriirkan ku fur arjiga desktop-ka ee Cage"
 }

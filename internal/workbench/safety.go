@@ -253,6 +253,7 @@ func (s *Server) finishLocationProbe(ctx context.Context, observed *cage.GateSta
 	}
 	unsafe := probeErr != nil || state != cage.CheckPassed
 	if unsafe && client != nil && observed.Mode != cage.GateClosed {
+		s.endRegistryQueries()
 		closed, e := client.CloseObserved(ctx, *observed, reason)
 		if errors.Is(e, cage.ErrObservationSuperseded) {
 			return nil
@@ -330,6 +331,7 @@ func (s *Server) revokeNetworkNow(reason string, pause bool) error {
 	s.mu.Unlock()
 	s.safetyOp.Lock()
 	defer s.safetyOp.Unlock()
+	s.endRegistryQueries()
 	client, err := s.gateClient()
 	if err != nil {
 		return errors.Join(intentErr, err)
@@ -1003,6 +1005,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 		return errors.New("外网已手动暂停；可重新检测以恢复联网")
 	}
 	defer func() { s.mu.Lock(); s.checkCancel = nil; s.mu.Unlock() }()
+	s.endRegistryQueries()
 	state, err := client.BeginCheck(ctx)
 	if err == nil {
 		s.publishGate(state)
@@ -1010,6 +1013,7 @@ func (s *Server) runSafetyCheck() (returned error) {
 	s.safetyOp.Unlock()
 	if err != nil {
 		if previous != nil {
+			s.endRegistryQueries()
 			_, _ = client.CloseObserved(context.Background(), *previous, "检测未启动，外网保持关闭")
 		}
 		return err
@@ -1597,6 +1601,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	timing.stage("configuration")
 	if issue != "" {
 		timing.result = "observation_failed"
+		s.endRegistryQueries()
 		closed, e := client.CloseObserved(context.Background(), state, issue)
 		timing.stage("gate_close")
 		if errors.Is(e, cage.ErrObservationSuperseded) {
@@ -1619,6 +1624,7 @@ func (s *Server) finishSafetyObservation(ctx context.Context, client *cage.GateC
 	timing.stage("gate_renew")
 	if err != nil {
 		timing.result = "renew_failed"
+		s.endRegistryQueries()
 		closed, e := client.CloseObserved(context.Background(), state, "运行监测未能续期，请重新检测")
 		timing.stage("gate_close")
 		if errors.Is(e, cage.ErrObservationSuperseded) {

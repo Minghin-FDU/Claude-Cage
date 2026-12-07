@@ -219,22 +219,28 @@ func (s *Server) environmentVersionView(ctx context.Context) environmentVersionV
 var versionField = regexp.MustCompile(`^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?$`)
 
 // installedVersion reads a version as guest-tools.sh does before an update:
-// the first field of a --version line, or the third of "gh version".
+// the first line whose first field is a version, or for gh the third field
+// of a "gh version" line.
 func installedVersion(name, output string) string {
-	line, _, _ := strings.Cut(strings.TrimSpace(output), "\n")
-	fields := strings.Fields(line)
-	if name == "gh" && len(fields) >= 3 && fields[0] == "gh" && fields[1] == "version" {
-		fields = fields[2:]
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if name == "gh" {
+			if len(fields) < 3 || fields[0] != "gh" || fields[1] != "version" {
+				continue
+			}
+			fields = fields[2:]
+		}
+		if len(fields) > 0 && versionField.MatchString(fields[0]) {
+			return strings.TrimPrefix(fields[0], "v")
+		}
 	}
-	if len(fields) == 0 || !versionField.MatchString(fields[0]) {
-		return ""
-	}
-	return strings.TrimPrefix(fields[0], "v")
+	return ""
 }
 
-// managedToolStatus compares numerically with the version Cage installs. A
-// managed entry that is not a version (Chromium, Claude Code) needs the
-// online check.
+// managedToolStatus predicts what the tools update decides: it skips a tool
+// whose version dpkg --compare-versions orders at or after the one Cage
+// installs. A managed entry that is not a version (Chromium, Claude Code)
+// needs the online check.
 func managedToolStatus(name, output, managed string) (status, latest, reason string) {
 	want := installedVersion("", managed)
 	if want == "" {
@@ -244,7 +250,7 @@ func managedToolStatus(name, output, managed string) (status, latest, reason str
 	switch {
 	case have == "":
 		return "unknown", "", reasonInstalledUnknown
-	case version.AtLeast(have, want):
+	case version.CompareDebian(have, want) >= 0:
 		return "current", want, ""
 	}
 	return "update_available", want, ""

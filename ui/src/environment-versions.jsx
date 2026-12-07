@@ -1,5 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from "react";
 import { api } from "./api";
+import { getClientContext } from "./client-context.mjs";
 import { LoaderCircle, RefreshCw } from "lucide-react";
 import { CLAUDE_DESKTOP_UPDATE_CONFIRM } from "./account-desktop-state.mjs";
 import { SafetyMessage } from "./safety-message";
@@ -7,74 +8,65 @@ import { activeInterfaceLanguage, useTranslation } from "./interface-language.mj
 import { localizeBackendMessage } from "./backend-message.mjs";
 import { ReleaseDetails, useCooldown } from "./release-notice";
 import {
-  checkRetryAt, componentLabel, desktopToolEntry, indexBased, releaseMessage, releaseNeedsAttention,
-  shortCommit, toolStatusText, updateButtonStates, versionReasons,
+  checkRetryAt, componentLabel, desktopToolEntry, indexBased, latestRequest, noteRetryAt, releaseMessage, releaseNeedsAttention,
+  retryDeadline, shortCommit, toolStatusText, updateActions, updateButtonStates, updateConfirm, versionReasons,
 } from "./version-check-state.mjs";
-
-const UPDATE_BODY = "请先保存浏览器和编辑器中的内容。浏览器、编辑器会短暂重启，编辑器内的终端可能结束；工作台终端、项目文件和登录状态会保留。";
-const TOOLS_REPAIR_BODY = "比对显示环境工具均已是最新。继续将重新检查并修复已安装的工具；请先保存浏览器和编辑器中的内容，浏览器、编辑器会短暂重启。";
 
 export function EnvironmentVersions({ status, onConfirm }) {
   const tr = useTranslation();
   const [data, setData] = useState(null), [desktop, setDesktop] = useState(null), [error, setError] = useState(""), [loading, setLoading] = useState(false), [starting, setStarting] = useState(false);
-  const [checking, setChecking] = useState(false), [retryAt, setRetryAt] = useState(0);
-  const checkRequest = useRef(null);
+  const [checking, setChecking] = useState(false), [, setRetryNoted] = useState(0);
+  // Readings, the check included, share one request slot: a newer one, or a
+  // change of the environment, drops whatever the older one answers.
+  const requests = useRef(null);
+  if (!requests.current) requests.current = latestRequest();
+  const connection = getClientContext().connection_id;
+  const retryAt = retryDeadline(connection);
   const coolingDown = useCooldown(retryAt);
   const hintId = useId();
-  const readDesktop = () => status.vm_running ? api("/claude-desktop").catch(() => null) : Promise.resolve(null);
+  const readDesktop = signal => status.vm_running ? api("/claude-desktop", undefined, undefined, {}, { signal }).catch(() => null) : Promise.resolve(null);
   const refresh = async () => {
-    setLoading(true);
+    const request = requests.current.start();
+    setLoading(true); setChecking(false);
     try {
-      const [versions, desktopState] = await Promise.all([api("/environment/versions"), readDesktop()]);
+      const [versions, desktopState] = await Promise.all([api("/environment/versions", undefined, undefined, {}, { signal: request.signal }), readDesktop(request.signal)]);
+      if (!request.live()) return;
       setData(versions);
       setDesktop(desktopState?.installed ? desktopState : null);
       setError("");
-    } catch (e) { setError(e.message); }
-    finally { setLoading(false); }
+    } catch (e) { if (request.live()) setError(e.message); }
+    finally {
+      if (request.live()) setLoading(false);
+      request.finish();
+    }
   };
   useEffect(() => {
-    // A check answered for the environment as it was; its state changed.
-    checkRequest.current?.abort();
-    checkRequest.current = null;
-    setChecking(false);
-    let live = true;
-    setLoading(true);
-    Promise.all([api("/environment/versions"), readDesktop()])
-      .then(([next, desktopState]) => {
-        if (!live) return;
-        setData(next);
-        setDesktop(desktopState?.installed ? desktopState : null);
-        setError("");
-      })
-      .catch((e) => { if (live) setError(e.message); })
-      .finally(() => { if (live) setLoading(false); });
-    return () => { live = false; };
+    // Whatever was read or checked answered for the environment as it was.
+    refresh();
   }, [status.vm_running, status.job?.running]);
-  useEffect(() => () => checkRequest.current?.abort(), []);
+  useEffect(() => () => requests.current.cancel(), []);
   // The only request that leaves this computer or the environment, and only on click.
   const checkLatest = async () => {
-    if (retryAt > Date.now()) return;
-    checkRequest.current?.abort();
-    const controller = new AbortController();
-    checkRequest.current = controller;
-    setChecking(true); setError("");
+    if (retryDeadline(connection) > Date.now()) return;
+    const request = requests.current.start();
+    setChecking(true); setLoading(false); setError("");
     try {
-      const next = await api("/environment/versions/check", {}, undefined, {}, { signal: controller.signal });
-      if (controller.signal.aborted) return;
-      setData(next); setRetryAt(checkRetryAt(next.app));
-    } catch (e) { if (!controller.signal.aborted) setError(e.message); }
+      const next = await api("/environment/versions/check", {}, undefined, {}, { signal: request.signal });
+      noteRetryAt(connection, checkRetryAt(next.app));
+      setRetryNoted(n => n + 1);
+      if (!request.live()) return;
+      setData(next);
+    } catch (e) { if (request.live()) setError(e.message); }
     finally {
-      if (checkRequest.current === controller) { checkRequest.current = null; setChecking(false); }
+      if (request.live()) setChecking(false);
+      request.finish();
     }
   };
   const busy = Boolean(status.job?.running) || starting;
   const states = updateButtonStates(data, tr);
+  const actions = updateActions({ status, versions: data, loading, checking, starting });
   const update = async (tools) => {
-    if (!(await onConfirm({
-      title: tools ? "更新环境工具？" : "更新环境组件？",
-      body: tools && states.tools.repair ? TOOLS_REPAIR_BODY : UPDATE_BODY,
-      confirm: tools ? "更新工具" : "更新组件",
-    }))) return;
+    if (!(await onConfirm(updateConfirm(tools, states)))) return;
     setStarting(true); setError("");
     try { await api(tools ? "/environment/tools" : "/environment/update", {}); }
     catch (e) { setError(e.message); }
@@ -111,6 +103,7 @@ export function EnvironmentVersions({ status, onConfirm }) {
       <h4>{tr("版本与组件")}</h4>
       <div className="setting-summary-row"><span>{tr("控制服务")}</span><strong>{data?.controller?.version || "—"}</strong></div>
       <div className="setting-summary-row"><span>{tr("构建提交")}</span><strong>{data?.build ? (data.build.commit ? <code title={data.build.commit}>{shortCommit(data.build.commit)}</code> : tr("未记录")) : (loading ? tr("正在读取…") : "—")}</strong></div>
+      {data?.build?.modified && <p className="footnote">{tr("此构建包含未提交的修改，提交核对仅反映已记录的提交。")}</p>}
       <div className="setting-summary-row"><span>{tr("环境组件")}</span><strong>{componentLabel(data?.components_status || data?.components?.status, tr) || (loading ? tr("正在读取…") : tr("暂时无法确认"))}</strong></div>
       <div className="environment-version-check">
         <button onClick={checkLatest} disabled={checking || coolingDown || loading || busy} aria-busy={checking}>
@@ -141,15 +134,15 @@ export function EnvironmentVersions({ status, onConfirm }) {
         {/* Fixed labels keep the buttons in place; hints only describe them. */}
         <button disabled={loading || busy || checking} aria-busy={loading} onClick={refresh}><RefreshCw size={14} className={loading ? "spin" : undefined} aria-hidden="true" />{tr("刷新版本")}</button>
         <span className="environment-update-action">
-          <button className={states.components.primary ? "primary" : undefined} disabled={busy || !status.vm_running || !states.components.primary} aria-describedby={describedBy("components")} onClick={() => update(false)}>{tr("更新环境组件")}</button>
+          <button className={states.components.primary ? "primary" : undefined} disabled={!actions.components} aria-describedby={describedBy("components")} onClick={() => update(false)}>{tr("更新环境组件")}</button>
           {hint("components", false)}
         </span>
         <span className="environment-update-action">
-          <button className={states.tools.primary && data?.tools_update_allowed ? "primary" : undefined} disabled={busy || !data?.tools_update_allowed} aria-describedby={describedBy("tools")} onClick={() => update(true)}>{tr("更新环境工具")}</button>
+          <button className={states.tools.primary && actions.tools ? "primary" : undefined} disabled={!actions.tools} aria-describedby={describedBy("tools")} onClick={() => update(true)}>{tr("更新环境工具")}</button>
           {hint("tools", states.tools.primary)}
         </span>
         {desktop?.installed && <span className="environment-update-action">
-          <button className={states.desktop.primary ? "primary" : undefined} disabled={busy || !status.vm_running} aria-describedby={describedBy("desktop")} onClick={updateDesktop}>{tr("更新 Claude Desktop")}</button>
+          <button className={states.desktop.primary ? "primary" : undefined} disabled={!actions.desktop} aria-describedby={describedBy("desktop")} onClick={updateDesktop}>{tr("更新 Claude Desktop")}</button>
           {hint("desktop", states.desktop.primary)}
         </span>}
       </div>
